@@ -39,6 +39,7 @@ import Quickshell
 import qs.Commons
 import "harness"
 import "plugin" as Vitals
+import "plugin/kit" as Kit
 
 ShellRoot {
   id: shell
@@ -48,6 +49,15 @@ ShellRoot {
   property var frozenRows: null
   property int switched: 0
   function check(ok, what) { console.log((ok ? "FOAMY OK " : "FOAMY FAIL ") + what) }
+  // The PanelToolTip inside a row (a Popup, so in `data`, not `children`).
+  function toolTipOf(item) {
+    var list = item ? item.data : []
+    for (var i = 0; i < list.length; i++) {
+      var d = list[i]
+      if (d && d.delay !== undefined && d.text !== undefined) return d
+    }
+    return null
+  }
   // PanelKeyCatcher (host code) turns keys into these signals; most steps
   // drive them directly. step6 presses a real Esc.
   function down(view) { view.moveRequested(0, 1) }
@@ -296,7 +306,7 @@ ShellRoot {
     var onProcess = view.cursor.index
     s.parse(JSON.stringify(Object.assign({}, s.stats, { mode: "full", sampleTimeMs: s.sampledAt + 4, gpus: twoGpus.slice(0, 1) })))
     check(onProcess === 3 && view.cursor.index === -1, "a process row under the cursor: a GPU count change resets it (" + onProcess + " -> " + view.cursor.index + ")")
-    s.parse(JSON.stringify(Object.assign({}, s.stats, { mode: "full", sampleTimeMs: s.sampledAt + 5, gpus: twoGpus })))
+    s.parse(JSON.stringify(Object.assign({}, s.stats, { mode: "full", sampleTimeMs: s.sampledAt + 5, cores: [15, 35, 55, 75], gpus: twoGpus })))
     view.cursor.hover(1)
     shell.down(view)
     shell.down(view)
@@ -319,6 +329,39 @@ ShellRoot {
     check(shell.keysOn(view, view.stopItem(view.coresStop)), "Right on the strip: the keys' border again")
     view.moveRequested(1, 0)
     check(view.hoveredCore === 2, "Right picks a thread on the cores strip")
+    var strip = view.stopItem(view.coresStop)
+    check(strip.cursorShape === Qt.ArrowCursor, "the non-clickable cores strip uses ArrowCursor (" + strip.cursorShape + ")")
+    // Cap the popup height so the Flickable scrolls, put the pointer on one
+    // end of the cores strip, move the thread with the keys, then scroll the
+    // strip under the still pointer: it must not steal the keys' cursor.
+    b.popup.maxHeight = Style.space(320)
+    wait.waitFor(function() { return view.flick.height > 0 && view.flick.height <= Style.space(320) + 2 && view.flick.contentHeight > view.flick.height }, 5000, function() {
+      view.revealCursor()
+      // Near the left edge of the strip (thread 3 in RTL, thread 0 in LTR).
+      ev.mouseMove(strip, Kit.FoamyStyle.gapSmall + 4, strip.height / 2, -1, Qt.NoButton, Qt.NoModifier)
+      check(view.cursor.index === view.coresStop && !view.cursor.byKeys, "pointer hover on the cores strip selects it without the keys' border")
+      var pointerCore = view.hoveredCore
+      var stepDir = pointerCore > 0 ? -1 : 1
+      view.moveRequested(stepDir, 0)
+      var keyCore = view.hoveredCore
+      check(view.cursor.byKeys && keyCore !== pointerCore, "keys move to another thread while the pointer rests (" + pointerCore + " -> " + keyCore + ")")
+      var beforeY = view.flick.contentY
+      view.flick.contentY = Math.max(0, beforeY - 3)
+      wait.after(80, function() {
+        check(view.cursor.index === view.coresStop && view.cursor.byKeys && view.hoveredCore === keyCore,
+              "scrolling the cores strip under a still pointer keeps the keys' cursor and thread (byKeys " + view.cursor.byKeys + ", core " + view.hoveredCore + " vs " + keyCore + ")")
+        ev.mouseMove(strip, strip.width - Kit.FoamyStyle.gapSmall - 4, strip.height / 2, -1, Qt.NoButton, Qt.NoModifier)
+        check(!view.cursor.byKeys && view.hoveredCore !== pointerCore,
+              "a real pointer move on the cores strip takes the cursor back (byKeys " + view.cursor.byKeys + ", core " + view.hoveredCore + ")")
+        ev.mouseMove(view.band, 2, 2, -1, Qt.NoButton, Qt.NoModifier)
+        b.popup.maxHeight = 0
+        shell.step2b()
+      })
+    }, "the capped popup scrolls")
+  }
+  function step2b() {
+    var s = shell.s
+    var view = b.popup.bodyItem
     view.tabRequested(1)
     check(shell.switched === 1, "Tab switches to the next bar panel")
     // A process name is drawn as plain text, never as markup.
@@ -326,7 +369,43 @@ ShellRoot {
     s.detail = { processes: [{ name: "<b>x</b>", where: "", pct: 1 }], memoryProcesses: [] }
     var nameText = shell.withText(view.stopItem(view.cpuStart), "<b>x</b>")
     check(nameText !== null && nameText.textFormat === Text.PlainText, "a process name is plain text")
+    // Long unbroken working directory and extra lines in a process tooltip:
+    // capped to Style.space(320), wrapped, and bounded at 3 lines of 200 chars.
+    var longWord = new Array(241).join("w")
+    s.detail = { processes: [{ name: "node", where: longWord + "\na\nb\nc\nd", pct: 12 }], memoryProcesses: [] }
+    view.cursor.hover(view.cpuStart)
+    var procTip = shell.toolTipOf(view.stopItem(view.cpuStart))
+    var procLines = procTip ? procTip.text.split("\n") : []
+    check(procTip !== null && procTip.implicitWidth <= Style.space(320) + 0.5 && procTip.contentItem !== null && procTip.contentItem.wrapMode === Text.Wrap,
+          "a process row tooltip caps its width at Style.space(320) and wraps (" + (procTip ? Math.round(procTip.implicitWidth) + " px, wrap " + procTip.contentItem.wrapMode : "missing") + ")")
+    check(procLines.length <= 3 && procLines.every(function(l) { return l.length <= 200 }) && procTip !== null && procTip.text.indexOf("…") >= 0,
+          "a process row tooltip bounds text to 3 lines of 200 characters (lines " + procLines.length + ", first " + (procLines[0] ? procLines[0].length : 0) + ")")
     s.detail = kept
+    // GPU row tooltips: concise on Intel (the help prose stays on the page,
+    // not repeated in the tooltip) and bounded/wrapped on long driver text.
+    var keptGpus = s.stats.gpus
+    shell.inject({ gpus: [
+      { id: "0000:00:02.0", vendor: "intel", driver: "xe", name: "Intel Arc Graphics", type: "integrated", asleep: false, busy: 15,
+        vramUsed: null, vramTotal: null, memoryPrivate: 1048576, frequencyMHz: 1250,
+        thermals: [{ temperature: 71, critical: 100, label: "pkg" }], error: "" },
+      { id: "0000:05:00.0", vendor: "amd", driver: "amdgpu", name: new Array(241).join("G") + "\nx\ny\nz", type: "discrete", asleep: false, busy: 40,
+        vramUsed: 2147483648, vramTotal: 17179869184, memoryPrivate: null, frequencyMHz: null, thermals: [], error: "" }
+    ] })
+    view.cursor.hover(view.graphicsStart)
+    var intelTip = shell.toolTipOf(view.stopItem(view.graphicsStart))
+    var intelLines = intelTip ? intelTip.text.split("\n") : []
+    check(intelTip !== null && intelLines.length <= 3 && intelLines.every(function(l) { return l.length < 80 })
+          && intelTip.text.indexOf("Intel Arc Graphics") >= 0 && intelTip.text.indexOf("0000:00:02.0") >= 0
+          && intelTip.text.indexOf(Kit.FoamyI18n.t("Click to pin to bar")) >= 0,
+          "an Intel GPU row tooltip stays concise without repeating help prose (" + JSON.stringify(intelTip ? intelTip.text : "") + ")")
+    view.cursor.hover(view.graphicsStart + 1)
+    var gpuTip = shell.toolTipOf(view.stopItem(view.graphicsStart + 1))
+    var gpuLines = gpuTip ? gpuTip.text.split("\n") : []
+    check(gpuTip !== null && gpuTip.implicitWidth <= Style.space(320) + 0.5 && gpuTip.contentItem !== null && gpuTip.contentItem.wrapMode === Text.Wrap
+          && gpuLines.length <= 3 && gpuLines.every(function(l) { return l.length <= 200 }) && gpuTip.text.indexOf("…") >= 0,
+          "a GPU row tooltip caps its width, wraps and bounds text to 3 lines of 200 characters ("
+          + (gpuTip ? Math.round(gpuTip.implicitWidth) + " px, lines " + gpuLines.length + ", first " + (gpuLines[0] ? gpuLines[0].length : 0) : "missing") + ")")
+    shell.inject({ gpus: keptGpus })
     view.cursor.emitTextKey(view, "s", Qt.ControlModifier)
     check(!b.editingSettings, "Ctrl+S is not the s shortcut")
     view.cursor.emitTextKey(view, "s")
@@ -337,6 +416,10 @@ ShellRoot {
     var s = shell.s
     var page = b.popup.bodyItem.settingsPage
     var cpuField = shell.numberField(page)
+    var expectedColumn = Kit.FoamyStyle.popupWidth - Kit.FoamyStyle.padding * 2
+    var fieldAt = cpuField.mapToItem(page, 0, 0)
+    check(Math.abs(cpuField.width - expectedColumn) <= 1 && Math.abs(fieldAt.x - (page.width - expectedColumn) / 2) <= 1,
+          "wide popup Settings keeps one centred column (" + cpuField.width + " px at x=" + Math.round(fieldAt.x) + " in " + page.width + " px)")
     check(cpuField && cpuField.value === 1, "the CPU warning field shows the saved value")
     var savesBefore = bar.saved.length
     b.settings = ({ cpuWarning: 77 })  // another monitor or the CLI changed it

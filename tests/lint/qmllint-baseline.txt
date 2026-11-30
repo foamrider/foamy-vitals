@@ -29,7 +29,6 @@ VitalsBarLabel.qml: missing-property: Member "body" not found on type "QObject" 
 VitalsBarLabel.qml: missing-property: Member "body" not found on type "QObject" | font.pixelSize: Style.font.body
 VitalsBarLabel.qml: missing-property: Member "family" not found on type "QObject" | property string fontFamily: Style.font.family
 VitalsBarLabel.qml: missing-property: Member "iconCanvas" not found on type "QObject" | implicitHeight: Style.bar.iconCanvas
-VitalsReadings.qml: missing-property: Member "background" not found on type "QObject" | readonly property color urgent: warningColor(Commons.Color.popups.background, Commons.Color.urgent)
 VitalsService.qml: import: Type VitalsService not declared as singleton in qmldir but using pragma Singleton
 VitalsService.qml: incompatible-type: Cannot assign binding of type QVariantMap to QVariantHash | environment: ({
 VitalsView.qml: id-shadows-member: Id for object Flickable shadows property "flick". Rename one or the other. | flick.contentY = 0
@@ -95,7 +94,6 @@ VitalsView.qml: unqualified: Unqualified access | readonly property string name:
 VitalsView.qml: unqualified: Unqualified access | section: cpuSection
 VitalsView.qml: unqualified: Unqualified access | section: graphics
 VitalsView.qml: unqualified: Unqualified access | section: memorySection
-VitalsView.qml: unqualified: Unqualified access | text: [row.name, row.modelData.id, view.temperatureDetail(row.modelData.thermal), isNaN(row.value("frequencyMHz")) ? "" : FoamyI18n.number(Math.round(row.value(
 VitalsView.qml: unqualified: Unqualified access | text: row.asleep ? FoamyI18n.t("Sleeping") : row.intel ? view.memoryAmount(row.value("memoryPrivate") / 1024) : view.pair(row.value("vramUsed") / 1073741824, ro
 VitalsView.qml: unqualified: Unqualified access | text: row.asleep ? FoamyI18n.t("Sleeping") : row.intel ? view.memoryAmount(row.value("memoryPrivate") / 1024) : view.pair(row.value("vramUsed") / 1073741824, ro
 VitalsView.qml: unqualified: Unqualified access | text: row.asleep ? FoamyI18n.t("Sleeping") : view.degrees(row.modelData.thermal.temperature)
@@ -104,7 +102,6 @@ VitalsView.qml: unqualified: Unqualified access | text: row.section && row.secti
 VitalsView.qml: unqualified: Unqualified access | text: row.section && row.section.memoryMode ? view.memoryAmount(row.modelData.rssKb) : view.processShare(row.modelData.pct)
 VitalsView.qml: unqualified: Unqualified access | text: view.gpuLegend(modelData)
 VitalsView.qml: unqualified: Unqualified access | text: view.processLabel(row.modelData)
-VitalsView.qml: unqualified: Unqualified access | text: view.processLabel(row.modelData) + (row.section && row.section.memoryMode ? "" : " · " + FoamyI18n.t("100% = 1 thread"))
 VitalsView.qml: unqualified: Unqualified access | value: Prefs.value(Schema.fields, view.settings, key)
 VitalsView.qml: unqualified: Unqualified access | value: view.diskCapacity(parent.modelData.usedKb, parent.modelData.totalKb)
 VitalsView.qml: unqualified: Unqualified access | view.saveRequested(key, v)

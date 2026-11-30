@@ -87,15 +87,14 @@ QtObject {
   readonly property bool showGpu: !isNaN(gpu) && (isNaN(cpu) || gpu > cpu) && (isNaN(memory) || gpu > memory)
   readonly property string barMetric: preference("barDisplay") === "adaptive" ? (showGpu ? "gpu" : showMemory ? "memory" : "cpu") : preference("barDisplay")
 
-  // Warnings use the theme's urgent colour, or with the toggle off the
-  // theme's own red (colors.toml), darkened on light surfaces.
+  // Warning text on `surface`: the theme's urgent colour, or with the toggle
+  // off its red (colors.toml), lightened or darkened only until it reads.
   function warningColor(surface, urgent) {
-    if (preference("useThemeWarningColors"))
-      return urgent
-    return surface.hslLightness > 0.5 ? Qt.darker(FoamyPalette.error, 1.35) : FoamyPalette.error
+    var base = preference("useThemeWarningColors") ? (urgent.a > 0 ? urgent : Commons.Color.urgent) : FoamyPalette.error
+    return FoamyPalette.onSurface(base, surface.a > 0 ? surface : FoamyPalette.background)
   }
-  readonly property color urgent: warningColor(Commons.Color.popups.background, Commons.Color.urgent)
-  // Warning text and glyphs in the popup: the same colour, made readable
-  // there (meters and the core strip keep `urgent`).
+  // Raw warning colour for large fills (meters and the core strip).
+  readonly property color urgent: preference("useThemeWarningColors") ? Commons.Color.urgent : FoamyPalette.error
+  // Warning text and glyphs in the popup.
   readonly property color urgentInk: FoamyPalette.onSurface(urgent)
 }

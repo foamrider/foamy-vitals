@@ -6,6 +6,7 @@ import qs.Commons as Commons
 import qs.Ui
 import "kit"
 import "kit/FoamyPrefs.js" as Prefs
+import "kit/FoamyText.js" as FoamyText
 import "Preferences.js" as Schema
 import "History.js" as History
 import "Gpus.js" as Gpus
@@ -125,8 +126,13 @@ PanelKeyCatcher {
   FoamyCursor {
     id: cursor
     count: view.btopStop + 1
-    onIndexChanged: if (index !== view.coresStop && !coresMouse.containsMouse)
+    onIndexChanged: if (index !== view.coresStop && (!coresHover.hovered || cursor.byKeys))
       view.hoveredCore = -1
+  }
+
+  property point keysScenePoint: Qt.point(-1, -1)
+  HoverHandler {
+    id: pointerTracker
   }
 
   onLiveChanged: if (!live) {
@@ -163,6 +169,7 @@ PanelKeyCatcher {
   }
 
   onMoveRequested: function (dx, dy) {
+    keysScenePoint = pointerTracker.hovered ? pointerTracker.point.scenePosition : Qt.point(-1, -1)
     if (dy === 0 && cursor.index === coresStop && cores.length) {
       // h/l pick a thread on the strip: the keys have the cursor there.
       cursor.byKeys = true
@@ -498,6 +505,7 @@ PanelKeyCatcher {
         GraphicsSection {
           id: graphics
           cursorByKeys: cursor.byKeys
+          formatThermal: view.temperatureDetail
           Repeater {
             id: gpuRows
             model: r.multiGpu ? r.gpuRows : []
@@ -705,6 +713,7 @@ PanelKeyCatcher {
               id: coresStrip
               width: parent.width
               height: Style.space(18) + FoamyStyle.gap
+              cursorShape: Qt.ArrowCursor
               hasCursor: cursor.at(view.coresStop) && view.coresStop >= 0
               byKeys: cursor.byKeys
               Row {
@@ -724,17 +733,33 @@ PanelKeyCatcher {
                     opacity: modelData === null ? 0.08 : view.hoveredCore === index ? 1 : 0.15 + 0.75 * view.coreLoad(modelData) / 100
                   }
                 }
-              }
-              MouseArea {
-                id: coresMouse
-                anchors.fill: coreRow
-                hoverEnabled: true
-                onPositionChanged: function (mouse) {
-                  cursor.hover(view.coresStop)
-                  view.hoveredCore = Math.min(view.cores.length - 1, Math.max(0, Math.floor((FoamyI18n.rightToLeft ? width - mouse.x : mouse.x) / Math.max(1, width) * view.cores.length)))
+                HoverHandler {
+                  id: coresHover
+                  property point scenePoint: Qt.point(-1, -1)
+                  cursorShape: Qt.ArrowCursor
+                  function updateCore(at, localX) {
+                    scenePoint = at
+                    cursor.hover(view.coresStop)
+                    view.hoveredCore = Math.min(view.cores.length - 1, Math.max(0, Math.floor((FoamyI18n.rightToLeft ? coreRow.width - localX : localX) / Math.max(1, coreRow.width) * view.cores.length)))
+                  }
+                  onHoveredChanged: {
+                    if (hovered) {
+                      const at = point.scenePosition
+                      if (!cursor.byKeys || Math.abs(at.x - view.keysScenePoint.x) + Math.abs(at.y - view.keysScenePoint.y) > 0.01)
+                        updateCore(at, point.position.x)
+                      else
+                        scenePoint = at
+                    } else if (!cursor.at(view.coresStop)) {
+                      view.hoveredCore = -1
+                    }
+                  }
+                  onPointChanged: {
+                    const at = point.scenePosition
+                    if (hovered && Math.abs(at.x - scenePoint.x) + Math.abs(at.y - scenePoint.y) > 0.01)
+                      updateCore(at, point.position.x)
+                    scenePoint = at
+                  }
                 }
-                onExited: if (!cursor.at(view.coresStop))
-                  view.hoveredCore = -1
               }
             }
           }
@@ -796,6 +821,7 @@ PanelKeyCatcher {
     visible: view.editingSettings
     width: parent.width
     height: parent.height
+    columnWidth: FoamyStyle.popupWidth - FoamyStyle.padding * 2
     saving: view.saving
     error: view.settingsError
     retryable: view.retryable
@@ -882,6 +908,21 @@ PanelKeyCatcher {
   component Caption: Label {
     color: view.dim
     font.pixelSize: FoamyStyle.font.bodySmall
+  }
+  component RowToolTip: PanelToolTip {
+    id: tip
+    property string rawText: ""
+    // The host's tooltip is as wide as its text and wraps only under a cap,
+    // so a long process path or driver label would span past the popup.
+    implicitWidth: Math.min(implicitContentWidth + leftPadding + rightPadding, Commons.Style.space(320))
+    text: FoamyText.cap(rawText, 3, 200)
+    fontFamily: FoamyStyle.fontFamily
+    Binding {
+      target: tip.contentItem
+      property: "wrapMode"
+      value: Text.Wrap
+      when: tip.contentItem !== null
+    }
   }
 
   component Overview: Column {
@@ -1137,10 +1178,9 @@ PanelKeyCatcher {
       anchors.verticalCenter: parent.verticalCenter
       text: row.section && row.section.memoryMode ? view.memoryAmount(row.modelData.rssKb) : view.processShare(row.modelData.pct)
     }
-    PanelToolTip {
+    RowToolTip {
       visible: row.hasCursor
-      text: view.processLabel(row.modelData) + (row.section && row.section.memoryMode ? "" : " · " + FoamyI18n.t("100% = 1 thread"))
-      fontFamily: FoamyStyle.fontFamily
+      rawText: processName.text + (row.section && row.section.memoryMode ? "" : " · " + FoamyI18n.t("100% = 1 thread"))
     }
   }
 
@@ -1149,6 +1189,7 @@ PanelKeyCatcher {
     id: section
     // As ProcessSection's.
     property bool cursorByKeys: false
+    property var formatThermal: null
     // Name, busy, temperature and VRAM columns, as fractions of the row.
     readonly property var columns: [0.40, 0.24, 0.13, 0.23]
     function columnWidth(i) {
@@ -1197,6 +1238,7 @@ PanelKeyCatcher {
     readonly property bool onBar: !!r.barGpu && r.barGpu.id === modelData.id
     readonly property bool asleep: modelData.asleep === true
     readonly property bool intel: modelData.vendor === "intel"
+    readonly property string thermalDetail: section && section.formatThermal ? section.formatThermal(modelData.thermal) : ""
     readonly property string action: pinned ? FoamyI18n.t("Click to unpin") : FoamyI18n.t("Click to pin to bar")
     // Measured on the row's cursor fill over the popup, so a warning keeps
     // one colour at rest and under the cursor.
@@ -1302,12 +1344,13 @@ PanelKeyCatcher {
         color: row.asleep ? view.dim : row.modelData.vramWarning ? row.urgentInk : view.foreground
       }
     }
-    PanelToolTip {
+    RowToolTip {
       visible: row.hasCursor
-      text: [row.name, row.modelData.id, view.temperatureDetail(row.modelData.thermal), isNaN(row.value("frequencyMHz")) ? "" : FoamyI18n.number(Math.round(row.value("frequencyMHz"))) + " MHz", row.intel ? FoamyI18n.t("Intel GPU: busiest engine and private allocations from accessible processes for this user.") : "", row.action].filter(function (line) {
+      rawText: [row.name, [row.modelData.id, row.thermalDetail, isNaN(row.value("frequencyMHz")) ? "" : FoamyI18n.number(Math.round(row.value("frequencyMHz"))) + " MHz"].filter(function (part) {
+          return part !== ""
+        }).join(" · "), row.action].filter(function (line) {
         return line !== ""
       }).join("\n")
-      fontFamily: FoamyStyle.fontFamily
     }
   }
 

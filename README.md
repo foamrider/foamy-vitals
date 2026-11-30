@@ -39,8 +39,8 @@ omarchy plugin add https://github.com/foamrider/foamy-vitals.git --enable
   saved in Omarchy's `shell.json`.
 
 **Use theme warning colors** is on by default: warnings use the theme's urgent
-color. Turn it off to use the theme's red (from its `colors.toml`), darkened on
-light surfaces. Warning thresholds stay the same.
+color. Turn it off to use the theme's red (from its `colors.toml`), lightened
+or darkened where needed to stay readable. Warning thresholds stay the same.
 
 IPC: `omarchy-shell foamy.vitals open|close|toggle|settings|refresh`.
 

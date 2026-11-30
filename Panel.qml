@@ -113,21 +113,34 @@ Panel {
 
   function openBtop() {
     launchError = ""
-    if (!btopCheck.running)
-      btopCheck.running = true
+    if (btopCheck.running)
+      return
+    btopCheck.pending = true
+    btopCheck.running = true
+  }
+  function finishBtopCheck(ok) {
+    if (!btopCheck.pending)
+      return
+    btopCheck.pending = false
+    if (!ok) {
+      launchError = "Install btop to use this shortcut."
+      return
+    }
+    Quickshell.execDetached(["omarchy-launch-or-focus-tui", "btop"])
+    close()
   }
   // Checked on each use, so installing btop later needs no shell restart.
   Process {
     id: btopCheck
-    command: ["omarchy-cmd-present", "btop"]
-    onExited: function (code) {
-      if (code !== 0) {
-        root.launchError = "Install btop to use this shortcut."
-        return
-      }
-      Quickshell.execDetached(["omarchy-launch-or-focus-tui", "btop"])
-      root.close()
+    property bool pending: false
+    command: ["timeout", "--kill-after=1s", "3s", "omarchy-cmd-present", "btop"]
+    onExited: function (code, status) {
+      // QProcess::NormalExit is 0 (Process does not re-export QProcess enums).
+      root.finishBtopCheck(code === 0 && status === 0)
     }
+    // A command that cannot start emits no exited(), only running -> false.
+    onRunningChanged: if (!running)
+      root.finishBtopCheck(false)
   }
 
   function save(key, next) {

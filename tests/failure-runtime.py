@@ -44,9 +44,12 @@ exec {TIMEOUT} "$@"
 """,
     # df's outcome comes from a mode file too: nothing (every mount failed),
     # "partial" (rows, then exit 1 for one dead mount, as GNU df does), "ok",
-    # or "empty" (only the header: no local disk).
+    # "empty" (only the header: no local disk), or "hang" (ignores TERM).
     "df": """#!/bin/sh
 mode=$(cat "$FOAMY_OUT/df-mode" 2>/dev/null)
+if [ "$mode" = hang ]; then
+  exec python3 -c 'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(8)'
+fi
 if [ "$mode" = empty ]; then
   echo 'Filesystem Type 1024-blocks Used Available Capacity Mounted on'
   exit 0
@@ -60,8 +63,20 @@ fi
 echo 'df: /mnt/x: Input/output error' >&2
 exit 1
 """,
-    "hostnamectl": "#!/bin/sh\necho laptop\n",
-    "omarchy-cmd-present": '#!/bin/sh\n[ "$1" = btop ] && [ -e "$FOAMY_OUT/btop-present" ]\n',
+    "hostnamectl": """#!/bin/sh
+if [ "$(cat "$FOAMY_OUT/chassis-mode" 2>/dev/null)" = hang ]; then
+  exec python3 -c 'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(8)'
+fi
+echo laptop
+""",
+    "omarchy-cmd-present": """#!/bin/sh
+[ "$1" = btop ] || exit 1
+mode=$(cat "$FOAMY_OUT/btop-present" 2>/dev/null)
+if [ "$mode" = hang ]; then
+  exec python3 -c 'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(8)'
+fi
+[ -e "$FOAMY_OUT/btop-present" ]
+""",
     "omarchy-launch-or-focus-tui": '#!/bin/sh\nprintf "%s\\n" "$*" >>"$FOAMY_OUT/launched"\n',
 }
 
@@ -152,6 +167,7 @@ ShellRoot {
   FileView { id: launchedFile; path: shell.out + "/launched"; blockLoading: true; printErrors: false }
   FileView { id: btopFile; path: shell.out + "/btop-present"; blockWrites: true; atomicWrites: false }
   FileView { id: dfMode; path: shell.out + "/df-mode"; blockWrites: true; atomicWrites: false }
+  FileView { id: chassisMode; path: shell.out + "/chassis-mode"; blockWrites: true; atomicWrites: false }
   FileView { id: uptimeText; path: shell.out + "/uptime"; blockWrites: true; atomicWrites: false }
   FileView { id: loadText; path: shell.out + "/loadavg"; blockWrites: true; atomicWrites: false }
   property int uptimeLoads: 0
@@ -340,6 +356,11 @@ ShellRoot {
     check(raw < 4.5, "the theme's raw red is under 4.5:1 on the popup (" + raw.toFixed(2) + ":1)")
     var rawWarning = FoamyPalette.contrastRatio(FoamyPalette.urgent, card)
     check(rawWarning < 4.5, "the theme's raw warning colour is under 4.5:1 on the popup (" + rawWarning.toFixed(2) + ":1)")
+    var barLabelText = shell.shownText(a, a.barText)
+    shell.reads(barLabelText, a.barSurface, "the bar warning text with theme warning colours")
+    a.settings = ({ useThemeWarningColors: false })
+    shell.reads(barLabelText, a.barSurface, "the bar warning text with theme warning colours off")
+    a.settings = ({})
     shell.reads(shell.shownText(view, shell.gpuErrorText), card, "the GPU row error on the popup")
     // The cards that warn (with two GPUs the GPU cards are hidden): each
     // card's label, glyph, value and detail.
@@ -494,10 +515,82 @@ ShellRoot {
     check(s.loadAverages.length === 3, "the load reads three averages before the failed read (" + JSON.stringify(s.loadAverages) + ")")
     shell.missingIn(s.loadFile, function() { return shell.loadFailures }, step20, "the load read fails")
   }
+  function btopProc() {
+    var list = a.data || []
+    for (var i = 0; i < list.length; i++) {
+      var d = list[i]
+      if (d && d.command !== undefined && d.command.indexOf("omarchy-cmd-present") >= 0) return d
+    }
+    return null
+  }
   function step20() {
     check(s.loadAverages.length === 0, "a failed load read is unknown, not the last reading (" + JSON.stringify(s.loadAverages) + ")")
-    console.log("FOAMY DONE")
-    Qt.quit()
+    // Signal crash of the direct child (CrashExit, status !== 0): neither
+    // btopCheck nor diskProcess may treat a signal death as normal exit 0/1.
+    var proc = shell.btopProc()
+    var savedBtopCmd = shell.copyStrings(proc ? proc.command : [])
+    var savedDiskCmd = shell.copyStrings(s.diskProcess.command)
+    var launchesBefore = shell.text(launchedFile)
+    a.launchError = ""
+    if (proc) {
+      proc.pending = true
+      proc.exited(0, 1)
+    }
+    check(a.launchError === "Install btop to use this shortcut." && shell.text(launchedFile) === launchesBefore,
+          "a CrashExit btop check fails instead of launching (" + a.launchError + ")")
+    s.diskProcess.command = ["python3", "-c", "import os, signal, sys; signal.signal(signal.SIGHUP, signal.SIG_DFL); sys.stdout.write('Filesystem Type 1024-blocks Used Available Capacity Mounted on\\n/dev/nvme0n1p2 btrfs 2000 1000 1000 50% /\\n'); sys.stdout.flush(); os.kill(os.getpid(), signal.SIGHUP)"]
+    var beforeRuns = diskRuns
+    s.refreshDisks()
+    wait.waitFor(function() { return shell.diskRuns > beforeRuns && !s.diskProcess.running }, 5000, function() {
+      check(s.disks.length === 0 && s.diskStatus === "Disk capacity unavailable",
+            "a signal-killed df is unavailable, not partial (" + s.disks.length + " rows, " + s.diskStatus + ")")
+      if (proc) proc.command = savedBtopCmd
+      s.diskProcess.command = savedDiskCmd
+      shell.disksIn("ok", step22, "disks populated before failed start")
+    }, "signal-killed checks end")
+  }
+  function copyStrings(xs) {
+    var out = []
+    for (var i = 0; xs && i < xs.length; i++) out.push(String(xs[i]))
+    return out
+  }
+  function step22() {
+    var proc = shell.btopProc()
+    var savedBtopCmd = shell.copyStrings(proc ? proc.command : [])
+    var savedDiskCmd = shell.copyStrings(s.diskProcess.command)
+    if (proc) proc.command = ["/nonexistent-foamy-btop-check"]
+    s.diskProcess.command = ["/nonexistent-foamy-df"]
+    a.launchError = ""
+    a.openBtop()
+    s.refreshDisks()
+    wait.after(250, function() {
+      check(proc !== null && !proc.running && a.launchError === "Install btop to use this shortcut.",
+            "a btop check that fails to start settles with a hint (" + a.launchError + ")")
+      check(!s.diskProcess.running && s.disks.length === 0 && s.diskStatus === "Disk capacity unavailable",
+            "a df that fails to start clears stale disks (" + s.disks.length + " rows, " + s.diskStatus + ")")
+      if (proc) proc.command = savedBtopCmd
+      s.diskProcess.command = savedDiskCmd
+      // Hung children ignoring SIGTERM: timeout --kill-after=1s 3s stops all three within ~4 s.
+      btopFile.setText("hang\n")
+      dfMode.setText("hang")
+      chassisMode.setText("hang")
+      s.chassis = "laptop"
+      a.launchError = ""
+      a.openBtop()
+      s.refreshDisks()
+      s.started = false
+      s.start()
+      wait.after(4800, function() {
+        check(proc !== null && !proc.running && a.launchError === "Install btop to use this shortcut.",
+              "a hung btop check ignoring SIGTERM is killed by its deadline (running " + (proc ? proc.running : true) + ", " + a.launchError + ")")
+        check(!s.diskProcess.running && s.diskStatus === "Disk capacity unavailable",
+              "a hung df ignoring SIGTERM is killed by --kill-after (running " + s.diskProcess.running + ", " + s.diskStatus + ")")
+        check(!s.chassisProcess.running && s.chassis === "",
+              "a hung hostnamectl ignoring SIGTERM is killed by --kill-after (running " + s.chassisProcess.running + ", chassis " + JSON.stringify(s.chassis) + ")")
+        console.log("FOAMY DONE")
+        Qt.quit()
+      })
+    })
   }
 }
 """
