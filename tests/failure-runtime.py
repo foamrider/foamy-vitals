@@ -47,8 +47,12 @@ exec {TIMEOUT} "$@"
     # "empty" (only the header: no local disk), or "hang" (ignores TERM).
     "df": """#!/bin/sh
 mode=$(cat "$FOAMY_OUT/df-mode" 2>/dev/null)
-if [ "$mode" = hang ]; then
-  exec python3 -c 'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(8)'
+if [ "$mode" = hang ] || [ "$mode" = teardown ]; then
+  exec python3 -c '
+import os, pathlib, signal, sys, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+(pathlib.Path(os.environ["FOAMY_OUT"]) / ("df-pid-" + sys.argv[1])).write_text(str(os.getpid()))
+time.sleep(15)' "$mode"
 fi
 if [ "$mode" = empty ]; then
   echo 'Filesystem Type 1024-blocks Used Available Capacity Mounted on'
@@ -176,6 +180,7 @@ ShellRoot {
   FileView { id: callsFile; path: shell.out + "/helper-calls"; blockLoading: true; printErrors: false }
   FileView { id: launchedFile; path: shell.out + "/launched"; blockLoading: true; printErrors: false }
   FileView { id: btopFile; path: shell.out + "/btop-present"; blockWrites: true; atomicWrites: false }
+  FileView { id: teardownPid; path: shell.out + "/df-pid-teardown"; blockAllReads: true; printErrors: false }
   FileView { id: dfMode; path: shell.out + "/df-mode"; blockWrites: true; atomicWrites: false }
   FileView { id: chassisMode; path: shell.out + "/chassis-mode"; blockWrites: true; atomicWrites: false }
   FileView { id: uptimeText; path: shell.out + "/uptime"; blockWrites: true; atomicWrites: false }
@@ -607,13 +612,29 @@ ShellRoot {
               "a hung df ignoring SIGTERM is killed by --kill-after (running " + s.diskProcess.running + ", " + s.diskStatus + ")")
         check(!s.chassisProcess.running && s.chassis === "",
               "a hung hostnamectl ignoring SIGTERM is killed by --kill-after (running " + s.chassisProcess.running + ", chassis " + JSON.stringify(s.chassis) + ")")
-        console.log("FOAMY DONE")
-        Qt.quit()
+        dfMode.setText("teardown")
+        s.refreshDisks()
+        wait.waitFor(function() { return Number(shell.text(teardownPid)) > 1 }, 2000, function() {
+          console.log("FOAMY DONE")
+          Qt.quit()
+        }, "second df started before teardown")
       })
     })
   }
 }
 """
+
+
+def df_exited(marker):
+    if not marker.exists():
+        return False
+    pid = int(marker.read_text())
+    try:
+        state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+    except FileNotFoundError:
+        return True
+    # An orphan already killed may await reaping by the harness environment.
+    return state == "Z"
 
 
 def main():
@@ -622,7 +643,19 @@ def main():
     theme = KIT / "tests/fixtures/themes/dim-red.toml"
     run = harness.Run("4.5", SHELL, plugin=PLUGIN, theme=theme, prefix="foamy-vitals-failure-", fakebin=FAKEBIN)
     (run.out / "warning-sample").write_text(json.dumps(WARNING_SAMPLE) + "\n")
-    run.run(timeout=120)
+    # Inspect the two real df PIDs before the harness kills its private session.
+    run.start()
+    try:
+        run.wait(120)
+        stopped = run.process.poll() is not None
+        for mode in ("hang", "teardown"):
+            marker = run.out / f"df-pid-{mode}"
+            if not harness.wait_for(lambda marker=marker: df_exited(marker), 2):
+                stopped = False
+                print(f"FAIL df process did not start or survived {mode}")
+    finally:
+        run.stop()
+    run.ok = stopped and "FOAMY DONE" in run.log and not run.failures()
     oks = run.log.count("FOAMY OK")
     # Every host command the Panel runs has a stand-in above.
     for line in run.host_commands():

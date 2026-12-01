@@ -2,7 +2,9 @@
 # Read one byte past the budget to detect a cut mount name. Only complete
 # rows reach the QML collector, including the header used by its parser.
 export LC_ALL=C
-df -P -k -l -T 2>/dev/null | head -c 65537 | awk '
+# Supervise df directly. If the shell collecting the pipeline disappears,
+# TERM starts timeout's same one-second grace period for its df child.
+setpriv --pdeathsig TERM timeout --kill-after=1s 3s df -P -k -l -T 2>/dev/null | head -c 65537 | awk '
   { bytes += length($0) + 1 }
   bytes > 65536 { exit 3 }
   NR > 1 && $1 !~ /^\/dev\// { next }

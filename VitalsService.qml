@@ -299,7 +299,8 @@ QtObject {
   // any mount fails (a dead FUSE mount: ENOTCONN, EIO) but still prints the
   // others; keep those and say the list is partial.
   property Process diskProcess: Process {
-    command: ["timeout", "--kill-after=1s", "3s", "bash", service.pluginDir + "/disk-capacity.sh"]
+    // Close the pipeline on shell exit too, even if QML teardown cannot run.
+    command: ["setpriv", "--pdeathsig", "TERM", "bash", service.pluginDir + "/disk-capacity.sh"]
     stdout: StdioCollector {
       id: diskOutput
       waitForEnd: true
