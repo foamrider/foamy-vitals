@@ -54,6 +54,7 @@
   "No mounted local disks": "No mounted local disks",
   "Reading disk capacity": "Reading disk capacity",
   "Disk capacity unavailable": "Disk capacity unavailable",
+  "Disk list truncated": "Disk list truncated",
   "Some disks couldn't be read": "Some disks couldn't be read",
   "Telemetry unavailable. Retrying…": "Telemetry unavailable. Retrying…",
   "Intel GPU readings unavailable. Retrying…": "Intel GPU readings unavailable. Retrying…",

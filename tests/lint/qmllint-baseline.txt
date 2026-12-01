@@ -30,7 +30,6 @@ VitalsBarLabel.qml: missing-property: Member "body" not found on type "QObject" 
 VitalsBarLabel.qml: missing-property: Member "family" not found on type "QObject" | property string fontFamily: Style.font.family
 VitalsBarLabel.qml: missing-property: Member "iconCanvas" not found on type "QObject" | implicitHeight: Style.bar.iconCanvas
 VitalsService.qml: import: Type VitalsService not declared as singleton in qmldir but using pragma Singleton
-VitalsService.qml: incompatible-type: Cannot assign binding of type QVariantMap to QVariantHash | environment: ({
 VitalsView.qml: id-shadows-member: Id for object Flickable shadows property "flick". Rename one or the other. | flick.contentY = 0
 VitalsView.qml: id-shadows-member: Id for object FoamyCursor shadows property "cursor". Rename one or the other. | cursor.reset()
 VitalsView.qml: id-shadows-member: Id for object FoamySettingsPage shadows property "settingsPage". Rename one or the other. | implicitHeight: editingSettings ? settingsPage.implicitHeight : page.implicitHeight

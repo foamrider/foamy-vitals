@@ -85,10 +85,10 @@
 //!   reading's JSON keys. Another boot's lines are ignored.
 //! - `gpu-names`: `boot_id`, then `id<TAB>name` (`-`: pci.ids has none),
 //!   kept for the boot.
-//! - `intel-<ID>.json` (via `intel-<ID>.tmp` and a rename): each Intel GPU's
+//! - `intel-<ID>.json` (published by atomic rename): each Intel GPU's
 //!   baseline, `{"device","boot","time"(CLOCK_MONOTONIC ns),"clients"}`.
 //!
-//! Files are replaced with `O_TRUNC` and never written through a symlink.
+//! Other state files are written with `O_TRUNC` and never written through a symlink.
 //!
 //! # Reads
 //!

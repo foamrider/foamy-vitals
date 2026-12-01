@@ -213,15 +213,17 @@ QtObject {
     if (!diskPending)
       return
     diskPending = false
-    var rows = status === 0 && (code === 0 || code === 1) ? Filesystems.parse(output) : []
+    disks = status === 0 && (code === 0 || code === 1 || code === 3) ? Filesystems.parse(output) : []
+    if (status === 0 && code === 3) {
+      diskStatus = "Disk list truncated"
+      return
+    }
     if (status === 0 && code === 0) {
-      disks = rows
-      diskStatus = rows.length ? "" : "No mounted local disks"
+      diskStatus = disks.length ? "" : "No mounted local disks"
       return
     }
     console.warn("foamy.vitals: disk capacity query failed", code)
-    disks = rows
-    diskStatus = rows.length ? "Some disks couldn't be read" : "Disk capacity unavailable"
+    diskStatus = disks.length ? "Some disks couldn't be read" : "Disk capacity unavailable"
   }
 
   property Process statsProcess: Process {
@@ -297,10 +299,7 @@ QtObject {
   // any mount fails (a dead FUSE mount: ENOTCONN, EIO) but still prints the
   // others; keep those and say the list is partial.
   property Process diskProcess: Process {
-    command: ["timeout", "--kill-after=1s", "3s", "df", "-P", "-k", "-l", "-T"]
-    environment: ({
-        LC_ALL: "C"
-      })
+    command: ["timeout", "--kill-after=1s", "3s", "bash", service.pluginDir + "/disk-capacity.sh"]
     stdout: StdioCollector {
       id: diskOutput
       waitForEnd: true

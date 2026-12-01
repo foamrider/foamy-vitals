@@ -54,6 +54,16 @@ if [ "$mode" = empty ]; then
   echo 'Filesystem Type 1024-blocks Used Available Capacity Mounted on'
   exit 0
 fi
+if [ "$mode" = many ] || [ "$mode" = huge ]; then
+  echo 'Filesystem Type 1024-blocks Used Available Capacity Mounted on'
+  echo '/dev/root ext4 2000 1000 1000 50% /'
+  if [ "$mode" = many ]; then
+    awk 'BEGIN { for (i=1; i<=1000; i++) print "/dev/test" i, "ext4 1000 100 900 10% /disk" i }'
+  else
+    awk 'BEGIN { printf "/dev/long ext4 1000 100 900 10% /"; for (i=0; i<80000; i++) printf "x"; print "" }'
+  fi
+  exit 0
+fi
 if [ "$mode" = partial ] || [ "$mode" = ok ]; then
   echo 'Filesystem Type 1024-blocks Used Available Capacity Mounted on'
   echo '/dev/nvme0n1p2 btrfs 2000 1000 1000 50% /'
@@ -459,6 +469,16 @@ ShellRoot {
     check(s.disks.length === 2 && s.disks[0].mount === "/" && s.disks[1].mount === "/media/disk",
           "one unreadable mount keeps the other disks (" + JSON.stringify(s.disks) + ")")
     check(s.diskStatus === "Some disks couldn't be read", "and says the list is partial (" + s.diskStatus + ")")
+    shell.disksIn("many", manyDisks, "large mount list ends")
+  }
+  function manyDisks() {
+    check(s.disks.length === 64 && s.disks[0].mount === "/" && s.diskStatus === "Disk list truncated",
+          "only 64 disk rows reach the view and it shows the partial caption (" + s.disks.length + ")")
+    shell.disksIn("huge", hugeDisk, "oversized mount line ends")
+  }
+  function hugeDisk() {
+    check(s.diskProcess.stdout.text.length <= 65536 && s.disks.length === 1 && s.disks[0].mount === "/" && s.diskStatus === "Disk list truncated",
+          "a mount line cut by the byte limit is omitted and the view shows the partial caption")
     shell.disksIn("ok", step7, "a good df ends")
   }
   function step7() {
