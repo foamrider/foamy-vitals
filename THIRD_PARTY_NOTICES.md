@@ -12,9 +12,9 @@ How the lists are made:
 
 ## `foamy-vitals-helper`
 
-- `bin/aarch64/foamy-vitals-helper`: sha256 `267eede5ec22681ef10f463eaafbca5f9beecf86e0f35b70b7a5da792497d910`
-- `bin/x86_64/foamy-vitals-helper`: sha256 `1fd441dc71ad2bd1cab7d5a3b886590012780cdeaac33c129f7bfff679506739`
-- `native/native.pin`: source `ed50a57958420b3426fa1e1a5ffd74e02c8bccad3cc215baa405ae2f1bd0879a`, toolchain 1.99.1
+- `bin/aarch64/foamy-vitals-helper`: sha256 `56ac70538d733a02c4e84bced1bd968d5d0d0bc0871f332f4457bc573cc98fff`
+- `bin/x86_64/foamy-vitals-helper`: sha256 `78e8a1a3b5c7519cb94028a1056e77ff96d5af52d720e3aa922164c3314a68fe`
+- `native/native.pin`: source `75ee68b9621423bdd4f867ced81859da5fea37c67d803f929df91636a557c9e8`, toolchain 1.99.1
 
 ### Crates linked into `foamy-vitals-helper`
 
@@ -34,7 +34,7 @@ First-party crates (not third-party code, listed for completeness):
 
 | Crate | Version | Source | License | Arches | Notices |
 |---|---|---|---|---|---|
-| foamy-helper | 0.1.2 | `kit/rust/foamy-helper/` (foamy-kit, vendored) | MIT | both | [N4](#n4) |
+| foamy-helper | 0.1.3 | `kit/rust/foamy-helper/` (foamy-kit, vendored) | MIT | both | [N4](#n4) |
 | foamy-vitals-helper | 0.1.0 | `native/` (this plugin) | MIT | both | `LICENSE` |
 
 ### Toolchain code linked into `foamy-vitals-helper`
@@ -311,7 +311,7 @@ Copyright 2014 The Rust Project Developers. See the COPYRIGHT
 
 ### N4
 
-Shipped by: foamy-helper 0.1.2 (foamy-kit's LICENSE).
+Shipped by: foamy-helper 0.1.3 (foamy-kit's LICENSE).
 
 ```text
 MIT License

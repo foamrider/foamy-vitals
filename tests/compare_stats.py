@@ -1,10 +1,10 @@
 """Byte-for-byte comparison of two stats helpers on the same fake trees.
 
-  FOAMY_VITALS_REFERENCE='["/path/to/old/stats.sh"]' python3 -I tests/compare_stats.py [-v]
+  FOAMY_VITALS_REFERENCE='["bash", "/path/to/ref/stats.sh"]' python3 -I tests/compare_stats.py [-v]
 
 Runs every scenario below twice, once with the reference helper (an argv
-prefix as a JSON list, e.g. stats.sh from a 1.1.0 checkout, which also needs
-its intel_stats.py beside it) and once with
+prefix as a JSON list: #2's stats.sh, which also needs its intel_stats.py
+beside it) and once with
 FOAMY_HELPER (default: this checkout's helper), each on a fresh fake tree, and
 requires identical stdout bytes, exit codes, state files (cpu.*, procs.*,
 cache.*, gpus.*, current; gpu-names as a set of lines; intel-<ID>.json with
@@ -13,8 +13,11 @@ FOAMY_VITALS_REFERENCE it skips. Engine percentages depend on the real clock,
 so the Intel scenarios keep to readings that don't (no baseline, a capped
 engine, errors).
 
-The multi-GPU reference is #2's stats.sh with its intel_stats.py beside it:
-  git show <#2 head>:stats.sh > ref/stats.sh; git show <#2 head>:intel_stats.py > ref/intel_stats.py
+#2 is the multi-GPU pull request. It was not merged, so fetch its head,
+dfce0b9, first. git show writes the files without the executable bit, hence
+bash in the prefix:
+  git fetch origin pull/2/head
+  git show dfce0b9:stats.sh > ref/stats.sh; git show dfce0b9:intel_stats.py > ref/intel_stats.py
 """
 
 import json
@@ -270,12 +273,15 @@ def s_network(t, run):
 
 
 def s_missing_procfs_files(t, run):
+    # All four tables at once: with only some gone, this helper keeps the
+    # readings of the others, where stats.sh blanked them all.
     t.process(300, "p", 5, 1)
-    for step, name in enumerate(("net/route", "net/dev", "meminfo", "stat", "uptime")):
-        if name != "uptime":
-            t.uptime(1000 + 3 * step)
+    for name in ("net/route", "net/dev", "meminfo", "stat"):
         (t.proc / name).unlink()
-        run()
+    t.uptime(1000)
+    run()
+    (t.proc / "uptime").unlink()
+    run()
 
 
 def s_uptime_formats(t, run):
@@ -313,7 +319,8 @@ def s_cpu_temperatures(t, run):
     run("--bar")
     shutil.rmtree(t.sys / "class/hwmon/hwmon10")
     shutil.rmtree(t.sys / "class/hwmon/hwmon2")
-    d = t.hwmon(3, "k10temp", [("Tccd1", 70000, None), ("Tctl", -1600, 95000)])
+    # Negative values where rounding halves up and stats.sh's cut toward zero agree.
+    d = t.hwmon(3, "k10temp", [("Tccd1", 70000, None), ("Tctl", -1500, 95000)])
     t.uptime(1003)
     run("--bar")
     (d / "temp2_input").write_text("abc\n")
@@ -329,7 +336,7 @@ def s_cpu_temperatures(t, run):
     t.uptime(1009)
     run("--bar")
     shutil.rmtree(t.sys / "class/hwmon/hwmon3")
-    t.hwmon(4, "zenpower", [("Tdie", -600, 90000)])
+    t.hwmon(4, "zenpower", [("Tdie", -500, 90000)])
     (t.sys / "class/hwmon/hwmon5").mkdir()
     (t.sys / "class/hwmon/hwmon5/name").write_text("k10temp")
     t.uptime(1012)
@@ -815,12 +822,14 @@ def s_fractional_rankings(t, run):
 
 
 def s_odd_numbers_in_files(t, run):
-    t.hwmon(0, "coretemp", [("Package id 0", "045000", "0777")])
+    # Sensor values with a leading zero stay below one degree here, where
+    # stats.sh's octal reading and this helper's decimal one round alike.
+    t.hwmon(0, "coretemp", [("Package id 0", "0400", "0777")])
     d = t.gpu(
         "0000:03:00.0",
         "amdgpu",
         files=amd_files("007", "", "4096", discrete=True),
-        hwmon=[("edge", " 047000 ", "0100000"), ("junction", "061000", "-0"), ("mem", "-01", "1e3")],
+        hwmon=[("edge", " 0400 ", "0777"), ("junction", "0777", "-0"), ("mem", "-01", "1e3")],
     )
     (d / "mem_info_vram_total").write_bytes(b"4096")
     (d / "hwmon/hwmon0/temp1_label").write_bytes(b"edge")

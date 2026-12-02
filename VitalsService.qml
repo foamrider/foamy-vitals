@@ -58,6 +58,9 @@ QtObject {
   // Nothing is read or run until the leader asks for the first sample (the
   // preview harness feeds mock values instead).
   property bool started: false
+  property bool statsPending: false
+  property bool chassisPending: false
+  property bool diskPending: false
 
   function reading(source, key) {
     var v = source ? source[key] : null
@@ -72,7 +75,10 @@ QtObject {
     if (started)
       return
     started = true
-    chassisProcess.running = true
+    if (!chassisProcess.running) {
+      chassisPending = true
+      chassisProcess.running = true
+    }
   }
 
   function sample(full) {
@@ -86,6 +92,7 @@ QtObject {
     }
     pendingFull = false
     fullSample = !!full
+    statsPending = true
     statsProcess.command = ["timeout", "--kill-after=1s", "5s"].concat(FoamyNative.command(pluginDir, "foamy-vitals-helper", full ? ["stats"] : ["stats", "--bar"]))
     statsProcess.running = true
     if (full) {
@@ -96,8 +103,10 @@ QtObject {
 
   function refreshDisks() {
     start()
-    if (!diskProcess.running)
-      diskProcess.running = true
+    if (diskProcess.running)
+      return
+    diskPending = true
+    diskProcess.running = true
   }
 
   function recordSample(parsed) {
@@ -173,6 +182,50 @@ QtObject {
     recordSample(parsed)
   }
 
+  function finishStats(code, status, output) {
+    if (!statsPending)
+      return
+    statsPending = false
+    if (status === 0 && FoamyNative.unavailable(code)) {
+      helperUnavailable = true
+      fail("This plugin's helper isn't available for this CPU.")
+    } else if (code !== 0 || status !== 0)
+      fail("Telemetry unavailable. Retrying…")
+    else
+      parse(output)
+    if (pendingFull)
+      sample(true)
+  }
+
+  function finishChassis(code, status, output) {
+    if (!chassisPending)
+      return
+    chassisPending = false
+    if (code === 0 && status === 0) {
+      chassis = output.trim()
+      return
+    }
+    chassis = ""
+    console.warn("foamy.vitals: chassis query failed", code)
+  }
+
+  function finishDisks(code, status, output) {
+    if (!diskPending)
+      return
+    diskPending = false
+    disks = status === 0 && (code === 0 || code === 1 || code === 3) ? Filesystems.parse(output) : []
+    if (status === 0 && code === 3) {
+      diskStatus = "Disk list truncated"
+      return
+    }
+    if (status === 0 && code === 0) {
+      diskStatus = disks.length ? "" : "No mounted local disks"
+      return
+    }
+    console.warn("foamy.vitals: disk capacity query failed", code)
+    diskStatus = disks.length ? "Some disks couldn't be read" : "Disk capacity unavailable"
+  }
+
   property Process statsProcess: Process {
     stdout: StdioCollector {
       id: statsOutput
@@ -189,17 +242,11 @@ QtObject {
         service.lastDiagnostic = message
       }
     }
-    onExited: function (code) {
-      if (FoamyNative.unavailable(code)) {
-        service.helperUnavailable = true
-        service.fail("This plugin's helper isn't available for this CPU.")
-      } else if (code !== 0)
-        service.fail("Telemetry unavailable. Retrying…")
-      else
-        service.parse(statsOutput.text)
-      if (service.pendingFull)
-        service.sample(true)
+    onExited: function (code, status) {
+      service.finishStats(code, status, statsOutput.text)
     }
+    onRunningChanged: if (!running)
+      service.finishStats(-1, 1, "")
   }
 
   property FileView hostnameFile: FileView {
@@ -208,25 +255,43 @@ QtObject {
   }
   property FileView uptimeFile: FileView {
     path: service.started ? "/proc/uptime" : ""
-    onLoaded: service.uptimeMinutes = Math.floor(Number(text().split(" ")[0]) / 60)
+    onLoaded: {
+      var field = text().split(" ")[0]
+      var seconds = field.trim() === "" ? NaN : Number(field)
+      // -1 shows "--": NaN in an int property would become 0 ("0h 0m").
+      service.uptimeMinutes = isFinite(seconds) && seconds >= 0 ? Math.floor(seconds / 60) : -1
+    }
+    // A failed reload must not leave the last uptime on screen as current.
+    onLoadFailed: service.uptimeMinutes = -1
   }
   property FileView loadFile: FileView {
     path: service.started ? "/proc/loadavg" : ""
-    onLoaded: service.loadAverages = text().trim().split(/\s+/).slice(0, 3).map(Number)
+    onLoaded: {
+      var fields = text().trim().split(/\s+/).slice(0, 3)
+      var values = fields.map(function (field) {
+        return field === "" ? NaN : Number(field)
+      })
+      // An empty list shows "--"; empty or unparsable text would otherwise
+      // show as "0.00" or "NaN".
+      service.loadAverages = values.length === 3 && values.every(function (value) {
+        return isFinite(value) && value >= 0
+      }) ? values : []
+    }
+    onLoadFailed: service.loadAverages = []
   }
 
   // Chassis detection is stable for the session; ask once per shell.
   property Process chassisProcess: Process {
-    command: ["timeout", "3s", "hostnamectl", "chassis"]
+    command: ["timeout", "--kill-after=1s", "3s", "hostnamectl", "chassis"]
     stdout: StdioCollector {
-      onStreamFinished: service.chassis = text.trim()
+      id: chassisOutput
+      waitForEnd: true
     }
-    onExited: function (code) {
-      if (code !== 0) {
-        service.chassis = ""
-        console.warn("foamy.vitals: chassis query failed", code)
-      }
+    onExited: function (code, status) {
+      service.finishChassis(code, status, chassisOutput.text)
     }
+    onRunningChanged: if (!running)
+      service.finishChassis(-1, 1, "")
   }
 
   // Capacity changes slowly: refreshed when a popup opens and every minute
@@ -234,24 +299,16 @@ QtObject {
   // any mount fails (a dead FUSE mount: ENOTCONN, EIO) but still prints the
   // others; keep those and say the list is partial.
   property Process diskProcess: Process {
-    command: ["timeout", "3s", "df", "-P", "-k", "-l", "-T"]
-    environment: ({
-        LC_ALL: "C"
-      })
+    // Close the pipeline on shell exit too, even if QML teardown cannot run.
+    command: ["setpriv", "--pdeathsig", "TERM", "bash", service.pluginDir + "/disk-capacity.sh"]
     stdout: StdioCollector {
       id: diskOutput
       waitForEnd: true
     }
-    onExited: function (code) {
-      var rows = code === 0 || code === 1 ? Filesystems.parse(diskOutput.text) : []
-      if (code === 0) {
-        service.disks = rows
-        service.diskStatus = rows.length ? "" : "No mounted local disks"
-        return
-      }
-      console.warn("foamy.vitals: disk capacity query failed", code)
-      service.disks = rows
-      service.diskStatus = rows.length ? "Some disks couldn't be read" : "Disk capacity unavailable"
+    onExited: function (code, status) {
+      service.finishDisks(code, status, diskOutput.text)
     }
+    onRunningChanged: if (!running)
+      service.finishDisks(-1, 1, "")
   }
 }

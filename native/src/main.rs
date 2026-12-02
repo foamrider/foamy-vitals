@@ -11,9 +11,11 @@
 //!   without process rankings; used while every popup is closed.
 //!
 //! Anything else prints `{"ok":false,"code":"INVALID_ARGUMENT","error":…}`
-//! and exits 2 (`stats.sh` ignored unknown arguments). A helper bug prints
-//! `{"ok":false,"code":"INTERNAL",…}` and exits 101. Otherwise the exit is 0
-//! and stdout is exactly one line, the sample:
+//! and exits 2 (`stats.sh` ignored unknown arguments). A helper bug (a
+//! panic) prints `{"ok":false,"code":"INTERNAL",…}` in place of the sample
+//! and exits 101; one in the Intel scan thread while or after the sample is
+//! written waits for the whole line and adds no second reply. Otherwise the
+//! exit is 0 and stdout is exactly one line, the sample:
 //!
 //! ```text
 //! {"mode":"full"|"bar","sampleTimeMs":N,"cpu":N|null,"cores":[N|null,…],
@@ -83,10 +85,10 @@
 //!   reading's JSON keys. Another boot's lines are ignored.
 //! - `gpu-names`: `boot_id`, then `id<TAB>name` (`-`: pci.ids has none),
 //!   kept for the boot.
-//! - `intel-<ID>.json` (via `intel-<ID>.tmp` and a rename): each Intel GPU's
+//! - `intel-<ID>.json` (published by atomic rename): each Intel GPU's
 //!   baseline, `{"device","boot","time"(CLOCK_MONOTONIC ns),"clients"}`.
 //!
-//! Files are replaced with `O_TRUNC` and never written through a symlink.
+//! Other state files are written with `O_TRUNC` and never written through a symlink.
 //!
 //! # Reads
 //!
@@ -156,8 +158,16 @@
 //!   `intel-<ID>.json` are invalid (Python had no limit).
 //! - Files are read up to the sizes above; a core number above 65535 in
 //!   `/proc/stat` ends the `cores` list. Bash's octal reading of numbers with
-//!   a leading zero is kept, except where Bash failed ("value too great for
-//!   base", which aborted the sample), which now reads as decimal.
+//!   a leading zero is kept in the state files and `/proc/uptime`, except
+//!   where Bash failed ("value too great for base", which aborted the
+//!   sample), which now reads as decimal.
+//! - Sensor files are decimal, and their millidegrees round to the nearest
+//!   degree, halves up: Bash read `045000` as octal (19 °C), and its
+//!   integer division cut negative values toward zero (-1600 and -2000 both
+//!   read -1).
+//! - A `stat`, `meminfo`, `net/route` or `net/dev` table that can't be read
+//!   leaves only its own readings unknown: gawk stopped at it, which blanked
+//!   processor, memory and network together.
 //! - A cached sample answers for 1 s instead of 2 s. The open popup asks
 //!   every 2 s, and the age is the gap between two helper starts in
 //!   `/proc/uptime`'s 10 ms steps: one late tick followed by an on-time one
@@ -211,45 +221,32 @@ impl Mode {
     }
 }
 
-fn fail(failure: &Failure) -> ExitCode {
-    let _ = json::print_line(&json::error_reply(failure));
-    ExitCode::from(failure.exit_code)
-}
-
 fn main() -> ExitCode {
-    // json::run's panic reply (INTERNAL, exit 101, no core dump); the raw sample line can't use it.
-    let previous = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        previous(info);
-        let _ = json::print_line(&json::error_reply(&Failure::coded(
-            "INTERNAL",
-            "internal error",
-        )));
-        std::process::exit(101);
-    }));
     // A wait for the state lock counts against it, so the children get
     // what is left and the helper still replies before the wrapper's kill.
     foamy_helper::process::set_run_budget(RUN_BUDGET);
-    let args: Vec<OsString> = env::args_os().skip(1).collect();
-    let mode = match args.iter().map(|arg| arg.as_bytes()).collect::<Vec<_>>()[..] {
-        [b"stats"] => Mode::Full,
-        [b"stats", b"--bar"] => Mode::Bar,
-        _ => {
-            return fail(
-                &Failure::coded(
-                    "INVALID_ARGUMENT",
-                    "usage: foamy-vitals-helper stats [--bar]",
-                )
-                .with_exit_code(2),
-            );
-        }
-    };
-    let line = sample(mode);
-    let mut stdout = io::stdout().lock();
-    match stdout.write_all(&line).and_then(|()| stdout.flush()) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(_) => ExitCode::from(1),
-    }
+    // The sample line goes out under the kit's reply lock and panic hook:
+    // a panic (in the Intel scan thread too) never cuts the line or adds a
+    // second reply, and ends in an INTERNAL reply or 101 with the children's
+    // process groups killed.
+    json::run_bytes(
+        || {
+            let args: Vec<OsString> = env::args_os().skip(1).collect();
+            let mode = match args.iter().map(|arg| arg.as_bytes()).collect::<Vec<_>>()[..] {
+                [b"stats"] => Mode::Full,
+                [b"stats", b"--bar"] => Mode::Bar,
+                _ => {
+                    return Err(Failure::coded(
+                        "INVALID_ARGUMENT",
+                        "usage: foamy-vitals-helper stats [--bar]",
+                    )
+                    .with_exit_code(2));
+                }
+            };
+            Ok(sample(mode))
+        },
+        json::error_reply,
+    )
 }
 
 fn env_path(name: &str, default: &str) -> PathBuf {
