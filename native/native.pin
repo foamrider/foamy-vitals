@@ -5,7 +5,7 @@
 crate native
 binary foamy-vitals-helper
 toolchain 1.99.1
-kit 0.17.1
-source 75ee68b9621423bdd4f867ced81859da5fea37c67d803f929df91636a557c9e8
+kit 0.17.2
+source e5d41083d00aa86ebd04985ee3b0c222a129a3a0c379447689c1d749183bfb21
 56ac70538d733a02c4e84bced1bd968d5d0d0bc0871f332f4457bc573cc98fff  bin/aarch64/foamy-vitals-helper
 78e8a1a3b5c7519cb94028a1056e77ff96d5af52d720e3aa922164c3314a68fe  bin/x86_64/foamy-vitals-helper
