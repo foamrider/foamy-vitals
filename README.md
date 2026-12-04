@@ -61,7 +61,9 @@ removed.
 
 Intel (`i915`/`xe`) monitoring uses unprivileged DRM client counters: it reads the DRM fdinfo of the current user's processes (only file
 descriptors that point at `/dev/dri`). GPU usage is the busiest engine,
-normalized for its engine count. The first sample has no usage reading. GPU
+normalized for its engine count. For Xe, each client's busy cycles are compared
+with the change in its GPU clock for the same engine class. The first sample
+can show private memory before a second sample provides usage. GPU
 memory shows private allocations, excluding shared buffers to avoid counting
 them twice; it is not total VRAM or resident memory. All Intel GPUs share one
 scan of the user's processes, and a descriptor's fdinfo is read only when it

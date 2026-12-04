@@ -435,5 +435,80 @@ class IntelTest(unittest.TestCase):
         self.assertEqual(sample["gpus"][0]["error"], UNAVAILABLE)
 
 
+def xe_counters(busy, total, capacity=None, engine="rcs"):
+    fields = (
+        (f"drm-cycles-{engine}", busy),
+        (f"drm-total-cycles-{engine}", total),
+        (f"drm-engine-capacity-{engine}", capacity),
+    )
+    return "".join(f"{key}: {value}\n" for key, value in fields if value is not None)
+
+
+class XeTest(unittest.TestCase):
+    def setUp(self):
+        self.tree = Tree(Path(self.enterContext(tempfile.TemporaryDirectory(prefix="foamy-vitals-xe-"))))
+        self.tree.intel(driver="xe", card="card0", pci_id="0x7d41")
+        self.tick = 0
+
+    def sample(self, *clients):
+        for ident, counters in enumerate(clients, 1):
+            text = (
+                f"drm-driver: xe\ndrm-pdev: {INTEL_DEVICE}\ndrm-client-id: {ident}\n"
+                f"drm-total-system: 64 MiB\ndrm-shared-system: 1 MiB\n{counters}"
+            )
+            self.tree.descriptor(41, ident, text, target="/dev/dri/renderD128")
+            if ident == 1:
+                self.tree.descriptor(42, 4, text, target="/dev/dri/card0")
+        self.tree.advance(self.tick, 3 * self.tick)
+        self.tick += 1
+        sample, stderr = self.tree.run("--bar")
+        (gpu,) = sample["gpus"]
+        self.assertEqual((gpu["id"], gpu["driver"], gpu["error"]), (INTEL_DEVICE, "xe", ""), stderr)
+        return gpu["busy"], gpu["memoryPrivate"]
+
+    def test_paired_cycles_and_private_memory(self):
+        memory = 63 * 1048576
+        self.assertEqual(self.sample(xe_counters(100, 1000)), (None, memory))
+        self.assertEqual(self.sample(xe_counters(10_000_100, 40_001_000)), (25.0, memory))
+
+    def test_busiest_class_adds_clients_at_their_own_clock_rates(self):
+        memory = 2 * 63 * 1048576
+        self.sample(xe_counters(100, 1000, 2) + xe_counters(50, 1200, engine="bcs"), xe_counters(400, 5000, 2))
+        # rcs contributes 40% and 25% on two engines. bcs contributes 60%.
+        self.assertEqual(
+            self.sample(xe_counters(180, 1100, 2) + xe_counters(110, 1300, engine="bcs"), xe_counters(500, 5200, 2)),
+            (65.0, memory),
+        )
+
+    def test_old_snapshot_and_zero_deltas(self):
+        memory = 63 * 1048576
+        self.tree.intel_state(SECOND, {"1": {"engines": {"rcs": 0}, "capacities": {}}})
+        self.assertEqual(self.sample(xe_counters(100, 1000)), (None, memory))
+        self.assertEqual(self.sample(xe_counters(100, 1000)), (None, memory))
+        self.assertEqual(self.sample(xe_counters(100, 1400)), (0.0, memory))
+        self.assertEqual(self.sample(xe_counters(200, 1800, 2)), (None, memory))
+        self.assertEqual(self.sample(xe_counters(300, 2200, 2)), (12.5, memory))
+
+    def test_unusable_pair_preserves_memory_and_recovers(self):
+        memory = 63 * 1048576
+        for fields in (
+            xe_counters(110, None) + xe_counters(None, 1200, engine="bcs"),
+            xe_counters(None, 1200),
+            xe_counters(110, 0),
+            xe_counters("bad", 1200),
+            xe_counters(110, "bad"),
+            xe_counters(110, 1200, 0),
+            xe_counters(90, 1200),
+            xe_counters(110, 900),
+            xe_counters(110, 1000),
+        ):
+            with self.subTest(fields=fields):
+                self.sample("")
+                self.sample(xe_counters(100, 1000))
+                self.assertEqual(self.sample(fields), (None, memory))
+                self.assertEqual(self.sample(xe_counters(200, 1400)), (None, memory))
+                self.assertEqual(self.sample(xe_counters(250, 1600)), (25.0, memory))
+
+
 if __name__ == "__main__":
     unittest.main()
