@@ -86,10 +86,24 @@ impl<V> Ordered<V> {
     }
 }
 
+// Each Xe sample holds busy cycles, its matching clock, and the engine count.
+type XeCycles = BTreeMap<String, [u64; 3]>;
+
+fn xe_cycle_sample(fields: &Ordered<&str>, engine: &str, busy: &str) -> Option<[u64; 3]> {
+    let busy = py_integer(busy, "")?;
+    let total = py_integer(fields.get(&format!("drm-total-cycles-{engine}"))?, "")?;
+    let capacity = match fields.get(&format!("drm-engine-capacity-{engine}")) {
+        Some(value) => py_integer(value, "")?,
+        None => 1,
+    };
+    (total > 0 && capacity > 0).then_some([busy, total, capacity])
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Client {
     pub engines: Ordered<u64>,
     pub capacities: Ordered<u64>,
+    cycles: XeCycles,
     pub private: Option<u128>,
 }
 
@@ -116,9 +130,8 @@ pub fn parse_client(
     }
     let field = |key: &str| fields.get(key).copied().unwrap_or("");
     let device = py_strip(field("drm-pdev"));
-    if !matches!(py_strip(field("drm-driver")), "i915" | "xe")
-        || !devices.iter().any(|wanted| wanted == device)
-    {
+    let driver = py_strip(field("drm-driver"));
+    if !matches!(driver, "i915" | "xe") || !devices.iter().any(|wanted| wanted == device) {
         return Ok(None);
     }
     let ident = py_strip(field("drm-client-id"));
@@ -127,8 +140,13 @@ pub fn parse_client(
     }
     let mut engines = Ordered::default();
     let mut capacities = Ordered::default();
+    let mut cycles = XeCycles::new();
     for (key, value) in &fields.0 {
         if let Some(engine) = key.strip_prefix("drm-engine-capacity-") {
+            // Cycle-only classes validate and store capacity with their clock.
+            if driver == "xe" && fields.get(&format!("drm-engine-{engine}")).is_none() {
+                continue;
+            }
             match py_integer(value, "") {
                 Some(count) if count > 0 => capacities.set(engine, count),
                 _ => return Err(Failure("Invalid Intel engine capacity".into())),
@@ -138,6 +156,12 @@ pub fn parse_client(
                 Some(count) => engines.set(engine, count),
                 None => return Err(Failure("Invalid Intel engine counter".into())),
             }
+        } else if driver == "xe"
+            && let Some(engine) = key.strip_prefix("drm-cycles-")
+            && !engine.is_empty()
+            && let Some(sample) = xe_cycle_sample(&fields, engine, value)
+        {
+            cycles.insert(engine.to_string(), sample);
         }
     }
     // Shared buffers are excluded: fdinfo can't deduplicate them across
@@ -148,6 +172,9 @@ pub fn parse_client(
         let Some(region) = key.strip_prefix("drm-total-") else {
             continue;
         };
+        if region.starts_with("cycles-") {
+            continue;
+        }
         regions += 1;
         let total = py_memory(value);
         let shared = py_memory(field(&format!("drm-shared-{region}")));
@@ -160,6 +187,7 @@ pub fn parse_client(
                     Client {
                         engines,
                         capacities,
+                        cycles,
                         private: None,
                     },
                 )));
@@ -173,6 +201,7 @@ pub fn parse_client(
         Client {
             engines,
             capacities,
+            cycles,
             private,
         },
     )))
@@ -412,6 +441,10 @@ pub fn parse_snapshot(text: &str) -> Option<Snapshot> {
         let client = client.as_object()?;
         let engines = counters(client.get("engines"), 0)?;
         let capacities = counters(client.get("capacities"), 1)?;
+        let cycles = match client.get("cycles") {
+            Some(value) => serde_json::from_value(value.clone()).ok()?,
+            None => XeCycles::new(),
+        };
         let private = match client.get("private") {
             None | Some(Value::Null) => None,
             Some(value) if value.is_u64() => value.as_u64().map(u128::from),
@@ -422,6 +455,7 @@ pub fn parse_snapshot(text: &str) -> Option<Snapshot> {
             Client {
                 engines,
                 capacities,
+                cycles,
                 private,
             },
         ));
@@ -434,9 +468,29 @@ pub fn parse_snapshot(text: &str) -> Option<Snapshot> {
     })
 }
 
-/// Busy percentage per engine since `previous`; raises the current counters
-/// to the previous ones where the kernel's counters regressed (so the next
-/// sample cannot count work twice).
+fn add_xe_usage(current: &mut XeCycles, old: &XeCycles, usage: &mut BTreeMap<String, f64>) {
+    current.retain(|engine, &mut [busy, total, capacity]| {
+        let Some(&[prior_busy, prior_total, prior_capacity]) = old.get(engine) else {
+            return true;
+        };
+        if prior_total == 0 || prior_capacity != capacity {
+            return true;
+        }
+        // Drop a discontinuity so a reset or rebound cannot count old work.
+        if busy < prior_busy || total < prior_total || (total == prior_total && busy != prior_busy)
+        {
+            return false;
+        }
+        if total > prior_total {
+            let pct = text::py_div(100 * u128::from(busy - prior_busy), total - prior_total);
+            *usage.entry(engine.clone()).or_default() += pct / capacity as f64;
+        }
+        true
+    });
+}
+
+/// Busy percentage per engine since `previous`. The nanosecond counters
+/// retain their high-water marks across regressions.
 pub fn utilization(
     current: &mut Snapshot,
     previous: Option<&Snapshot>,
@@ -452,12 +506,14 @@ pub fn utilization(
     if !(0 < elapsed && elapsed <= window_ns) {
         return Ordered::default();
     }
+    let mut xe_usage = BTreeMap::new();
     let mut totals: Ordered<u128> = Ordered::default();
     let mut capacities: Ordered<u64> = Ordered::default();
     for (ident, client) in &mut current.clients.0 {
         let Some(old) = previous.clients.get(ident) else {
             continue;
         };
+        add_xe_usage(&mut client.cycles, &old.cycles, &mut xe_usage);
         for (engine, counter) in &mut client.engines.0 {
             let capacity = client.capacities.get(engine).copied().unwrap_or(1);
             let Some(&prior) = old.engines.get(engine) else {
@@ -476,7 +532,7 @@ pub fn utilization(
         }
     }
     let elapsed = elapsed as u64;
-    Ordered(
+    let mut usage = Ordered(
         totals
             .0
             .into_iter()
@@ -487,7 +543,12 @@ pub fn utilization(
                 (engine, pct)
             })
             .collect(),
-    )
+    );
+    // Each client's clock measures its own interval. Sum client percentages by class.
+    for (engine, pct) in xe_usage {
+        usage.set(&engine, text::py_round1(pct.min(100.0)));
+    }
+    usage
 }
 
 fn render_snapshot(snapshot: &Snapshot) -> Vec<u8> {
@@ -505,6 +566,17 @@ fn render_snapshot(snapshot: &Snapshot) -> Vec<u8> {
         render_counters(&mut out, &client.engines);
         out.extend_from_slice(b",\"capacities\":");
         render_counters(&mut out, &client.capacities);
+        if !client.cycles.is_empty() {
+            out.extend_from_slice(b",\"cycles\":{");
+            for (index, (engine, [busy, total, capacity])) in client.cycles.iter().enumerate() {
+                if index > 0 {
+                    out.push(b',');
+                }
+                py_json_str(&mut out, engine);
+                out.extend_from_slice(format!(":[{busy},{total},{capacity}]").as_bytes());
+            }
+            out.push(b'}');
+        }
         out.extend_from_slice(b",\"private\":");
         match client.private {
             Some(private) => out.extend_from_slice(private.to_string().as_bytes()),

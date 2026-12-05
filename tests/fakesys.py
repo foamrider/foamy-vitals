@@ -253,9 +253,9 @@ class Tree:
         script.chmod(0o755)
         return log, reply
 
-    def intel(self, driver="i915", device=INTEL_DEVICE, card="card1", node=None, **gpu):
+    def intel(self, driver="i915", device=INTEL_DEVICE, card="card1", node=None, pci_id="0x7d55", **gpu):
         """A bound Intel GPU: PCI device, its DRM card and render node. Returns (card dir, device dir)."""
-        pci = self.gpu(device, driver, vendor="0x8086", device="0x7d55", **gpu)
+        pci = self.gpu(device, driver, vendor="0x8086", device=pci_id, **gpu)
         directory = pci / "drm" / card
         directory.mkdir(parents=True, exist_ok=True)
         (directory / "device").symlink_to(pci)
