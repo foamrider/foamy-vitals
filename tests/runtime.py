@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offscreen runtime checks of the real Panel on Omarchy 4.5 (the installed shell).
+"""Offscreen runtime checks of the real Panel on the selected Omarchy shell.
 
 Two bar instances share one VitalsService: only the leader samples and owns
 the foamy.vitals IPC target (called with `qs ipc`), closed popups take
@@ -16,7 +16,7 @@ The stats helper (bin/<arch>/foamy-vitals-helper) runs for real against this
 machine, with state in the temp dir.
   python3 tests/runtime.py
 
-The shell is /usr/share/omarchy/shell, or the tree in FOAMY_HOST_45.
+The kit selects the configured test shell or the installed release.
 """
 
 import os
@@ -25,8 +25,6 @@ import sys
 from pathlib import Path
 
 KIT = Path(os.environ.get("FOAMY_KIT", Path.home() / "GitHub/Personal/foamy-kit"))
-# The installed shell is 4.5; set before the harness reads it.
-os.environ.setdefault("FOAMY_HOST_45", "/usr/share/omarchy/shell")
 sys.path.insert(0, str(KIT / "preview"))
 import harness  # noqa: E402
 
@@ -239,21 +237,21 @@ ShellRoot {
     check(view.cursor.index === 1 && view.cursor.index === view.graphicsStart, "next: first GPU row")
     check(shell.keysOn(view, view.stopItem(1)), "the keys' cursor: the GPU row draws its border")
     var pinSaves = bar.saved.length
-    view.activateRequested()
+    view.activateRequested(Qt.NoModifier)
     var pinSaved = bar.saved[bar.saved.length - 1]
     check(bar.saved.length === pinSaves + 1 && pinSaved.settings.pinnedGpu === "0000:c1:00.0", "Enter on a GPU row pins it (" + JSON.stringify(pinSaved && pinSaved.settings) + ")")
     // The pin is saved from b's popup; a's settings come from the host, which this harness never updates.
     check(b.barText === "GPU " + view.percent(12), "the bar follows the pinned GPU once saved (" + b.barText + ")")
-    view.activateRequested()
+    view.activateRequested(Qt.NoModifier)
     check(bar.saved[bar.saved.length - 1].settings.pinnedGpu === "" && b.barText === "GPU " + view.percent(40),
           "Enter on the pinned row unpins it")
-    view.activateRequested()
+    view.activateRequested(Qt.NoModifier)
     view.cursor.hover(2)
     check(shell.keysLooks(view).length === 0, "the pointer on the next GPU row: no keys' border")
-    view.activateRequested()
+    view.activateRequested(Qt.NoModifier)
     check(bar.saved[bar.saved.length - 1].settings.pinnedGpu === "0000:05:00.0", "Enter on another row moves the pin")
     view.cursor.hover(1)
-    view.activateRequested()
+    view.activateRequested(Qt.NoModifier)
     check(bar.saved[bar.saved.length - 1].settings.pinnedGpu === "0000:c1:00.0", "and back")
     // The cursor is on the second GPU row; losing a GPU must not leave it on a process row.
     view.cursor.hover(2)
@@ -609,7 +607,7 @@ def ipc(run):
 
 
 def main():
-    run = harness.Run("4.5", SHELL, plugin=PLUGIN, language="ar", prefix="foamy-vitals-runtime-")
+    run = harness.Run(harness.test_host(), SHELL, plugin=PLUGIN, language="ar", prefix="foamy-vitals-runtime-")
     run.start()
     try:
         failures = ipc(run)
@@ -625,10 +623,10 @@ def main():
     if "another handler is registered for target foamy.vitals" in run.log:
         failures.append("FOAMY FAIL only the leader registers foamy.vitals")
     if "FOAMY DONE" in run.log and not failures:
-        print(f"4.5: {oks} checks passed")
+        print(f"{run.host_name}: {oks} checks passed")
         run.cleanup()
         return 0
-    print(f"4.5: FAILED ({oks} ok)\n" + "\n".join(failures or run.log.splitlines()[-40:]))
+    print(f"{run.host_name}: FAILED ({oks} ok)\n" + "\n".join(failures or run.log.splitlines()[-40:]))
     print(f"log kept at {run.base}")
     return 1
 
