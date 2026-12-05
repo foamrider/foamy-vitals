@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offscreen runtime checks of the real Panel on Omarchy 4.5 (the installed shell).
+"""Offscreen runtime checks of the real Panel on the selected Omarchy shell.
 
 Two bar instances share one VitalsService: only the leader samples and owns
 the foamy.vitals IPC target (called with `qs ipc`), closed popups take
@@ -16,7 +16,7 @@ The stats helper (bin/<arch>/foamy-vitals-helper) runs for real against this
 machine, with state in the temp dir.
   python3 tests/runtime.py
 
-The shell is /usr/share/omarchy/shell, or the tree in FOAMY_HOST_45.
+The kit selects the configured test shell or the installed release.
 """
 
 import os
@@ -25,8 +25,6 @@ import sys
 from pathlib import Path
 
 KIT = Path(os.environ.get("FOAMY_KIT", Path.home() / "GitHub/Personal/foamy-kit"))
-# The installed shell is 4.5; set before the harness reads it.
-os.environ.setdefault("FOAMY_HOST_45", "/usr/share/omarchy/shell")
 sys.path.insert(0, str(KIT / "preview"))
 import harness  # noqa: E402
 
@@ -609,7 +607,7 @@ def ipc(run):
 
 
 def main():
-    run = harness.Run("4.5", SHELL, plugin=PLUGIN, language="ar", prefix="foamy-vitals-runtime-")
+    run = harness.Run(harness.test_host(), SHELL, plugin=PLUGIN, language="ar", prefix="foamy-vitals-runtime-")
     run.start()
     try:
         failures = ipc(run)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offscreen checks of the Panel's failure paths on Omarchy 4.5.
+"""Offscreen checks of the Panel's failure paths on the selected Omarchy shell.
 
 Fake commands stand in for the boundaries: `timeout` passes through to the
 real one except for the stats helper, whose outcome a mode file picks (a
@@ -20,7 +20,6 @@ import sys
 from pathlib import Path
 
 KIT = Path(os.environ.get("FOAMY_KIT", Path.home() / "GitHub/Personal/foamy-kit"))
-os.environ.setdefault("FOAMY_HOST_45", "/usr/share/omarchy/shell")
 sys.path.insert(0, str(KIT / "preview"))
 import harness  # noqa: E402
 
@@ -641,7 +640,9 @@ def main():
     # A dark theme with a dim red (2.70:1 on the popup): the error line must
     # lighten until it reads.
     theme = KIT / "tests/fixtures/themes/dim-red.toml"
-    run = harness.Run("4.5", SHELL, plugin=PLUGIN, theme=theme, prefix="foamy-vitals-failure-", fakebin=FAKEBIN)
+    run = harness.Run(
+        harness.test_host(), SHELL, plugin=PLUGIN, theme=theme, prefix="foamy-vitals-failure-", fakebin=FAKEBIN
+    )
     (run.out / "warning-sample").write_text(json.dumps(WARNING_SAMPLE) + "\n")
     # Inspect the two real df PIDs before the harness kills its private session.
     run.start()
