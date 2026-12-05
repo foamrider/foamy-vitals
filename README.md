@@ -6,7 +6,7 @@ System activity and hardware readings.
 
 ## Install
 
-Requires Omarchy 4.5 on an x86_64 or
+Requires Omarchy 4.5 or 4.6 on an x86_64 or
 aarch64 CPU, Bash and GNU coreutils. Readings come from a bundled helper
 (`bin/<arch>/foamy-vitals-helper`, a static executable; other CPUs show
 "This plugin's helper isn't available for this CPU."). `nvidia-smi` is needed
