@@ -1,5 +1,5 @@
 pragma Singleton
-// foamy-kit 0.18.1 5c1689028465d05e3d0775ce50cf4352522be3fa5d796269977ae42bac4b64d2 — do not edit; change foamy-kit and run sync
+// foamy-kit 0.19.1 0c5593cd2260cd183f9b69b40980b0e718558e756d800d51533ba8ebf941f4eb — do not edit; change foamy-kit and run sync
 import QtQuick
 
 // Once-per-shell coordination for one plugin.
@@ -15,6 +15,9 @@ import QtQuick
 // Prefer FoamyMember over calling this directly.
 QtObject {
   id: root
+
+  // Wayland needs a live owner to serve selected text after its popup closes.
+  readonly property FoamyPrimarySelection primarySelection: FoamyPrimarySelection {}
 
   // Bumped on every change so bindings re-evaluate.
   property int revision: 0
