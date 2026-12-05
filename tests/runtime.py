@@ -239,21 +239,21 @@ ShellRoot {
     check(view.cursor.index === 1 && view.cursor.index === view.graphicsStart, "next: first GPU row")
     check(shell.keysOn(view, view.stopItem(1)), "the keys' cursor: the GPU row draws its border")
     var pinSaves = bar.saved.length
-    view.activateRequested()
+    view.activateRequested(Qt.NoModifier)
     var pinSaved = bar.saved[bar.saved.length - 1]
     check(bar.saved.length === pinSaves + 1 && pinSaved.settings.pinnedGpu === "0000:c1:00.0", "Enter on a GPU row pins it (" + JSON.stringify(pinSaved && pinSaved.settings) + ")")
     // The pin is saved from b's popup; a's settings come from the host, which this harness never updates.
     check(b.barText === "GPU " + view.percent(12), "the bar follows the pinned GPU once saved (" + b.barText + ")")
-    view.activateRequested()
+    view.activateRequested(Qt.NoModifier)
     check(bar.saved[bar.saved.length - 1].settings.pinnedGpu === "" && b.barText === "GPU " + view.percent(40),
           "Enter on the pinned row unpins it")
-    view.activateRequested()
+    view.activateRequested(Qt.NoModifier)
     view.cursor.hover(2)
     check(shell.keysLooks(view).length === 0, "the pointer on the next GPU row: no keys' border")
-    view.activateRequested()
+    view.activateRequested(Qt.NoModifier)
     check(bar.saved[bar.saved.length - 1].settings.pinnedGpu === "0000:05:00.0", "Enter on another row moves the pin")
     view.cursor.hover(1)
-    view.activateRequested()
+    view.activateRequested(Qt.NoModifier)
     check(bar.saved[bar.saved.length - 1].settings.pinnedGpu === "0000:c1:00.0", "and back")
     // The cursor is on the second GPU row; losing a GPU must not leave it on a process row.
     view.cursor.hover(2)
@@ -625,10 +625,10 @@ def main():
     if "another handler is registered for target foamy.vitals" in run.log:
         failures.append("FOAMY FAIL only the leader registers foamy.vitals")
     if "FOAMY DONE" in run.log and not failures:
-        print(f"4.5: {oks} checks passed")
+        print(f"{run.host_name}: {oks} checks passed")
         run.cleanup()
         return 0
-    print(f"4.5: FAILED ({oks} ok)\n" + "\n".join(failures or run.log.splitlines()[-40:]))
+    print(f"{run.host_name}: FAILED ({oks} ok)\n" + "\n".join(failures or run.log.splitlines()[-40:]))
     print(f"log kept at {run.base}")
     return 1
 

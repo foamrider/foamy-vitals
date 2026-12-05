@@ -662,10 +662,10 @@ def main():
         run.ok = False
         print(f"host command reached: {line}")
     if run.ok:
-        print(f"4.5 failures: {oks} checks passed")
+        print(f"{run.host_name} failures: {oks} checks passed")
         run.cleanup()
         return 0
-    print(f"4.5 failures: FAILED ({oks} ok)\n" + "\n".join(run.failures() or run.log.splitlines()[-40:]))
+    print(f"{run.host_name} failures: FAILED ({oks} ok)\n" + "\n".join(run.failures() or run.log.splitlines()[-40:]))
     print(f"log kept at {run.base}")
     return 1
 
