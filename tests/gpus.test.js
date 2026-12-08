@@ -13,7 +13,7 @@ const A = '0000:03:00.0', B = '0000:05:00.0', C = '0000:c1:00.0';
 const ids = list => Array.from(list, g => g.id);
 
 test('order puts integrated, discrete, then unknown, ties by address', () => {
-  const list = [{id: B, type: 'discrete'}, {id: C, type: 'integrated'}, {id: A, type: null}, {id: '0000:01:00.0', type: 'discrete'}, {type: 'discrete'}, null];
+  const list = [{id: B, type: 'discrete'}, {id: C, type: 'integrated'}, {id: A, type: null}, {id: '0000:01:00.0', type: 'discrete'}, {type: 'discrete'}, {id: 'not-a-pci-slot'}, null];
   assert.deepEqual(ids(G.order(list)), [C, '0000:01:00.0', B, A]);
 });
 

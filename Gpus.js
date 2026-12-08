@@ -8,7 +8,7 @@ function rank(gpu) {
 function order(gpus) {
   var list = Array.isArray(gpus) ? gpus : []
   return list.filter(function(gpu) {
-    return gpu && typeof gpu.id === "string" && gpu.id !== ""
+    return gpu && typeof gpu.id === "string" && /^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$/.test(gpu.id)
   }).sort(function(a, b) {
     var delta = rank(a) - rank(b)
     if (delta !== 0) return delta

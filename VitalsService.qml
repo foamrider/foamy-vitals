@@ -13,8 +13,7 @@ import "kit/FoamyNative.js" as FoamyNative
 // sample(); everything else only reads.
 //
 //   stats        the latest sample (bar and popup readings)
-//   detail       the latest full sample: process rankings for the popup. Bar
-//                samples never touch it, so lists stay put while hidden
+//   detail       process rankings from a full sample; cleared in bar mode
 //   history      two minutes of CPU, RAM, network and per-GPU readings
 //                (gpus: { PCI address: points })
 QtObject {
