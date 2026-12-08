@@ -11,6 +11,7 @@ The helper runs as a process; FOAMY_HELPER is its argv prefix as a JSON list
   FOAMY_HELPER='["bin/aarch64/foamy-vitals-helper", "stats"]' python3 -I tests/test_stats.py
 """
 
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -549,6 +550,90 @@ class FakeTreeTest(TreeCase):
         self.assertEqual(sample["gpus"], [])
         self.assertFalse(list(tree.state.glob("intel-*")), "no Intel GPU, no Intel scan")
 
+    def test_fresh_sample_byte_budget_includes_every_gpu_and_the_newline(self):
+        tree = self.tree
+        ids = self.base / "pci.ids"
+        for address, model in (("0000:00:01.0", "0001"), ("0000:00:02.0", "0002")):
+            tree.gpu(address, "amdgpu", device="0x" + model)
+        ids.write_text("1002  Vendor\n\t0001  A\n\t0002  B\n")
+        first = tree.run_raw("--bar")
+        self.assertEqual(first.returncode, 0)
+        self.assertEqual([g["name"] for g in strict(first.stdout.decode())["gpus"]], ["A", "B"])
+        extra = (1 << 20) - len(first.stdout)
+        for delta in (0, 1, -1):
+            # Each individual name fits. Only the complete encoded line crosses the limit.
+            shutil.rmtree(tree.state)
+            ids.write_text(
+                "1002  Vendor\n\t0001  A"
+                + "a" * (extra // 2)
+                + "\n\t0002  B"
+                + "b" * (extra - extra // 2 + delta)
+                + "\n"
+            )
+            reply = tree.run_raw("--bar")
+            if delta > 0:
+                self.assertNotEqual(reply.returncode, 0, "oversized fresh telemetry must fail")
+                self.assertEqual(strict(reply.stdout.decode())["code"], "SAMPLE_TOO_LARGE")
+                self.assertFalse(list(tree.state.glob("cache.*")), "a partial sample cannot be cached")
+                ids.write_text("1002  Vendor\n\t0001  recovered\n\t0002  B\n")
+                self.assertEqual(tree.run("--bar")[0]["gpus"][0]["name"], "recovered")
+            else:
+                self.assertEqual(reply.returncode, 0)
+                self.assertEqual(len(reply.stdout), (1 << 20) + delta)
+                self.assertEqual(tree.run_raw("--bar").stdout, reply.stdout)
+
+    def test_oversized_cache_with_valid_prefix_is_collected_again(self):
+        tree = self.tree
+        sample, _ = tree.run("--bar")
+        cache = next(tree.state.glob("cache.*"))
+        with cache.open("ab") as file:
+            file.write(b" " * (1 << 20))
+        (tree.proc / "meminfo").write_text("MemTotal: 200 kB\nMemAvailable: 50 kB\n")
+        self.assertNotEqual(sample["memTotalKb"], 200)
+        self.assertEqual(tree.run("--bar")[0]["memTotalKb"], 200)
+
+    def test_escaped_intel_label_counts_towards_the_sample_limit(self):
+        tree = self.tree
+        # Intel writes non-ASCII BMP characters as six ASCII bytes each.
+        _, pci = tree.intel(hwmon=[("ø" * 180000, 50000, 80000)])
+        reply = tree.run_raw("--bar")
+        self.assertNotEqual(reply.returncode, 0)
+        self.assertEqual(strict(reply.stdout.decode())["code"], "SAMPLE_TOO_LARGE")
+        label = pci / "hwmon/hwmon0/temp1_label"
+        # Truncating at the input cap would turn this label into the valid prefix "edge".
+        label.write_bytes(b"edge".ljust(1 << 20) + b"junction")
+        reply = tree.run_raw("--bar")
+        self.assertNotEqual(reply.returncode, 0)
+        self.assertEqual(strict(reply.stdout.decode())["code"], "SAMPLE_TOO_LARGE")
+        label.write_text("edge\n")
+        self.assertEqual(only(tree.run("--bar")[0])["thermals"][0]["label"], "edge")
+
+    def test_invalid_lock_cannot_publish_new_state(self):
+        tree = self.tree
+        tree.state.mkdir(mode=0o700)
+        lock = tree.state / "lock"
+        target = self.base / "unrelated"
+        target.write_bytes(b"keep")
+        lock.symlink_to(target)
+        result = tree.run_raw("--bar")
+        self.assertNotEqual(result.returncode, 0, "a sampler without its lock must fail")
+        self.assertEqual(strict(result.stdout.decode())["code"], "STATE_LOCK")
+        self.assertEqual(list(tree.state.iterdir()), [lock])
+        self.assertEqual(target.read_bytes(), b"keep")
+        lock.unlink()
+        self.assertEqual(tree.run("--bar")[0]["mode"], "bar")
+
+    def test_contended_lock_cannot_serve_even_a_fresh_cache(self):
+        tree = self.tree
+        sample, _ = tree.run("--bar")
+        with (tree.state / "lock").open() as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            # The helper must return its own error before the panel's five-second wrapper.
+            result = subprocess.run([*tree.helper, "--bar"], env=tree.env(), capture_output=True, timeout=5)
+            self.assertNotEqual(result.returncode, 0, "the locked cache is unavailable")
+            self.assertEqual(strict(result.stdout.decode())["code"], "STATE_LOCK_TIMEOUT")
+        self.assertEqual(tree.run("--bar")[0], sample)
+
     def test_state_files_are_never_written_through_a_symlink(self):
         tree = self.tree
         tree.gpu("0000:05:00.0", "amdgpu", files=amd_files(10, 1, 2, discrete=True))
@@ -556,9 +641,7 @@ class FakeTreeTest(TreeCase):
         tree.state.mkdir(mode=0o700)
         outside = self.base / "outside"
         outside.mkdir()
-        names = ["current", "lock", "gpu-names"] + [
-            f"{kind}.{n}" for kind in ("cache", "cpu", "procs", "gpus") for n in (0, 1)
-        ]
+        names = ["current", "gpu-names"] + [f"{kind}.{n}" for kind in ("cache", "cpu", "procs", "gpus") for n in (0, 1)]
         for name in names:
             (outside / name).write_text("keep\n")
             (tree.state / name).symlink_to(outside / name)

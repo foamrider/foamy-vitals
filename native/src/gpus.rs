@@ -14,7 +14,9 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader};
+use std::io::BufReader;
+
+use foamy_helper::io::{LineReader, is_over_limit};
 use std::path::{Path, PathBuf};
 
 use crate::intel;
@@ -165,12 +167,20 @@ fn blank(error: &[u8]) -> Vec<u8> {
 /// Bound GPUs in discovery order: `(id, device dir, driver)`. Devices are
 /// named by PCI address in any domain; the driver's control files (bind,
 /// new_id, uevent…) have no colon.
-fn discover(sys: &Path) -> Vec<(Vec<u8>, PathBuf, &'static str)> {
-    let mut found: Vec<(Vec<u8>, PathBuf, &'static str)> = Vec::new();
+type BoundDevice = (Vec<u8>, PathBuf, &'static str);
+
+fn discover(sys: &Path) -> Result<Vec<BoundDevice>, text::SampleTooLarge> {
+    let mut found = Vec::new();
+    let mut budget = text::SampleBudget::default();
     let mut seen = HashSet::new();
     for driver in DRIVERS {
         let dir = sys.join("bus/pci/drivers").join(driver);
-        for dev in glob(&dir, b"", b"") {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let start = found.len();
+        for entry in entries.filter_map(Result::ok) {
+            let dev = entry.path();
             let name = dev.file_name().map_or(&b""[..], |name| {
                 std::os::unix::ffi::OsStrExt::as_bytes(name)
             });
@@ -184,11 +194,14 @@ fn discover(sys: &Path) -> Vec<(Vec<u8>, PathBuf, &'static str)> {
             if !read_value(&dev.join("class")).starts_with(b"0x03") {
                 continue;
             }
+            // Even a sleeping GPU needs more than 128 bytes of JSON.
+            budget.charge(128)?;
             seen.insert(id.clone());
             found.push((id, dev, driver));
         }
+        found[start..].sort_unstable_by(|a, b| a.1.cmp(&b.1));
     }
-    found
+    Ok(found)
 }
 
 /// True for a sysfs used/total pair worth showing.
@@ -243,12 +256,18 @@ fn drives_display(dev: &Path) -> bool {
 
 /// This sample's GPUs, each with what to do with it: the asleep and the
 /// carried ones are done already.
-pub fn plan(sys: &Path, bar: bool, now: i64, boot: &[u8], saved: Option<&[u8]>) -> Vec<Gpu> {
+pub fn plan(
+    sys: &Path,
+    bar: bool,
+    now: i64,
+    boot: &[u8],
+    saved: Option<&[u8]>,
+) -> Result<Vec<Gpu>, text::SampleTooLarge> {
     let saved = saved
         .map(|data| parse_saved(data, boot))
         .unwrap_or_default();
     let mut gpus = Vec::new();
-    for (id, dev, driver) in discover(sys) {
+    for (id, dev, driver) in discover(sys)? {
         let status = read_value(&dev.join("power/runtime_status"));
         let was = saved.get(&id);
         let kind = was.map_or_else(|| gpu_type(&dev, driver, &id).to_vec(), |s| s.kind.clone());
@@ -307,13 +326,17 @@ pub fn plan(sys: &Path, bar: bool, now: i64, boot: &[u8], saved: Option<&[u8]>) 
         }
         gpus.push(gpu);
     }
-    gpus
+    Ok(gpus)
 }
 
 /// The reading of an amdgpu, radeon or nouveau GPU from its own sysfs files.
 /// Each value is read on its own: one unreadable file costs only that value
 /// or sensor, never the whole GPU.
-fn sysfs_reading(dev: &Path, kind: &[u8]) -> Vec<u8> {
+fn sysfs_reading(
+    dev: &Path,
+    kind: &[u8],
+    budget: &mut text::SampleBudget,
+) -> Result<Vec<u8>, text::SampleTooLarge> {
     let busy = integer(&dev.join("gpu_busy_percent"));
     let busy = if digits_within(&busy, 1, 3) && text::decimal(&busy) <= 100 {
         text::decimal(&busy).to_string().into_bytes()
@@ -341,6 +364,18 @@ fn sysfs_reading(dev: &Path, kind: &[u8]) -> Vec<u8> {
     } else {
         (b"null".to_vec(), b"null".to_vec())
     };
+    let mut out = Vec::with_capacity(256);
+    for part in [
+        &b"\"busy\":"[..],
+        &busy,
+        b",\"vramUsed\":",
+        &used,
+        b",\"vramTotal\":",
+        &total,
+        b",\"memoryPrivate\":null,\"frequencyMHz\":null,\"thermals\":[",
+    ] {
+        budget.append(&mut out, part)?;
+    }
     // "$dev"/hwmon/hwmon*/temp*_input, as one sorted list.
     let mut inputs: Vec<PathBuf> = glob(&dev.join("hwmon"), b"hwmon", b"")
         .iter()
@@ -351,7 +386,7 @@ fn sysfs_reading(dev: &Path, kind: &[u8]) -> Vec<u8> {
             .as_encoded_bytes()
             .cmp(b.as_os_str().as_encoded_bytes())
     });
-    let mut thermals = Vec::new();
+    let first = out.len();
     for input in inputs {
         let temperature = degrees(&input);
         if temperature == b"null" {
@@ -378,8 +413,8 @@ fn sysfs_reading(dev: &Path, kind: &[u8]) -> Vec<u8> {
         } else {
             b"null".to_vec()
         };
-        if !thermals.is_empty() {
-            thermals.push(b',');
+        if out.len() != first {
+            budget.append(&mut out, b",")?;
         }
         for part in [
             &b"{\"temperature\":"[..],
@@ -390,32 +425,21 @@ fn sysfs_reading(dev: &Path, kind: &[u8]) -> Vec<u8> {
             &label,
             b"\"}",
         ] {
-            thermals.extend_from_slice(part);
+            budget.append(&mut out, part)?;
         }
     }
-    let mut out = Vec::with_capacity(256);
-    for part in [
-        &b"\"busy\":"[..],
-        &busy,
-        b",\"vramUsed\":",
-        &used,
-        b",\"vramTotal\":",
-        &total,
-        b",\"memoryPrivate\":null,\"frequencyMHz\":null,\"thermals\":[",
-        &thermals,
-        b"],\"error\":\"\"",
-    ] {
-        out.extend_from_slice(part);
-    }
-    out
+    budget.append(&mut out, b"],\"error\":\"\"")?;
+    Ok(out)
 }
 
 /// Reads every GPU due a sysfs reading.
-pub fn read_sysfs(gpus: &mut [Gpu], now: i64) {
+pub fn read_sysfs(gpus: &mut [Gpu], now: i64) -> Result<(), text::SampleTooLarge> {
+    let mut budget = text::SampleBudget::default();
     for gpu in gpus.iter_mut().filter(|gpu| gpu.task == Task::Sysfs) {
-        gpu.fragment = sysfs_reading(&gpu.dev, &gpu.kind);
+        gpu.fragment = sysfs_reading(&gpu.dev, &gpu.kind, &mut budget)?;
         gpu.at = now.to_string().into_bytes();
     }
+    Ok(())
 }
 
 /// nvidia-smi's spelling of a PCI address: an 8-digit domain.
@@ -632,16 +656,18 @@ pub fn apply_intel(gpus: &mut [Gpu], readings: Option<Vec<Vec<u8>>>, now: i64) {
     }
 }
 
+type Names = BTreeMap<Vec<u8>, Vec<u8>>;
+
 /// Names from pci.ids (hwdata), which never change for a device, so they are
 /// kept for the boot in `gpu-names` (a `boot_id` line, then `id<TAB>name`;
 /// `-` for a GPU pci.ids does not know, so it is not looked up again). The
-/// file is read only when a GPU has no cached name. Returns `id → name`.
+/// file is read only when a GPU has no cached name. Returns `id → name` and whether the cache needs updating.
 pub fn names(
     gpus: &[Gpu],
-    store: &mut Store,
+    store: &Store,
     boot: &[u8],
     pci_ids: &Path,
-) -> BTreeMap<Vec<u8>, Vec<u8>> {
+) -> Result<(Names, bool), text::SampleTooLarge> {
     let mut names: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
     if let Some(data) = store.read("gpu-names") {
         let lines = complete_lines(&data);
@@ -684,28 +710,31 @@ pub fn names(
         models.push((gpu.id.clone(), model));
     }
     if !missed {
-        return names;
+        return Ok((names, false));
     }
     if !models.is_empty() {
         let wanted: Vec<&[u8]> = models.iter().map(|(_, model)| &model[..]).collect();
-        let found = lookup(pci_ids, &wanted);
+        let found = lookup(pci_ids, &wanted)?;
+        let mut budget = text::SampleBudget::default();
         for (id, model) in &models {
-            names.insert(
-                id.clone(),
-                found.get(model).cloned().unwrap_or_else(|| b"-".to_vec()),
-            );
+            let name = found.get(model).map_or(&b"-"[..], Vec::as_slice);
+            budget.charge(name.len())?;
+            names.insert(id.clone(), name.to_vec());
         }
     }
+    Ok((names, true))
+}
+
+pub fn save_names(names: &Names, boot: &[u8], store: &mut Store) {
     let mut file = boot.to_vec();
     file.push(b'\n');
-    for (id, name) in &names {
+    for (id, name) in names {
         file.extend_from_slice(id);
         file.push(b'\t');
         file.extend_from_slice(name);
         file.push(b'\n');
     }
     store.write("gpu-names", &file);
-    names
 }
 
 /// `vvvv  Vendor` opens a vendor's device list.
@@ -736,24 +765,24 @@ fn bracketed(name: &[u8]) -> &[u8] {
 /// The names of `models` (`vvvv:dddd`, lowercase) in pci.ids: "Navi 44
 /// [Radeon RX 9050 / 9060 XT]" is the product in brackets. The first entry of
 /// a model wins; reading stops once every model is found.
-fn lookup(path: &Path, models: &[&[u8]]) -> HashMap<Vec<u8>, Vec<u8>> {
+fn lookup(
+    path: &Path,
+    models: &[&[u8]],
+) -> Result<HashMap<Vec<u8>, Vec<u8>>, text::SampleTooLarge> {
     let mut found = HashMap::new();
     let mut need: HashSet<&[u8]> = models.iter().copied().collect();
     let Ok(file) = File::open(path) else {
-        return found;
+        return Ok(found);
     };
-    let mut reader = BufReader::new(file);
+    let mut reader = LineReader::new(BufReader::new(file), text::SAMPLE_LIMIT);
     let mut vendor: Option<Vec<u8>> = None;
-    let mut line = Vec::with_capacity(128);
+    let mut budget = text::SampleBudget::default();
     while !need.is_empty() {
-        line.clear();
-        match reader.read_until(b'\n', &mut line) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {}
-        }
-        if line.last() == Some(&b'\n') {
-            line.pop();
-        }
+        let line = match reader.read_line() {
+            Ok(Some(line)) => line,
+            Err(error) if is_over_limit(&error) => return Err(text::SampleTooLarge),
+            _ => break,
+        };
         if let Some(id) = vendor_line(&line) {
             vendor = Some(id.to_vec());
             continue;
@@ -768,6 +797,7 @@ fn lookup(path: &Path, models: &[&[u8]]) -> HashMap<Vec<u8>, Vec<u8>> {
             }
             let name = text::clean(bracketed(name));
             if !name.is_empty() {
+                budget.charge(name.len())?;
                 found.insert(model, name);
             }
             continue;
@@ -777,12 +807,17 @@ fn lookup(path: &Path, models: &[&[u8]]) -> HashMap<Vec<u8>, Vec<u8>> {
             vendor = None;
         }
     }
-    found
+    Ok(found)
 }
 
-/// The `gpus` array's contents and the state file to keep (`gpus.N`).
-pub fn render(gpus: &[Gpu], names: &BTreeMap<Vec<u8>, Vec<u8>>, boot: &[u8]) -> (Vec<u8>, Vec<u8>) {
-    let mut json = Vec::with_capacity(512 * gpus.len());
+/// Append GPU rows to the sample and return the state file to keep (`gpus.N`).
+pub fn render(
+    gpus: &[Gpu],
+    names: &Names,
+    boot: &[u8],
+    budget: &mut text::SampleBudget,
+    json: &mut Vec<u8>,
+) -> Result<Vec<u8>, text::SampleTooLarge> {
     let mut state = [&b"boot\t"[..], boot, b"\n"].concat();
     for (index, gpu) in gpus.iter().enumerate() {
         let vendor: &[u8] = match gpu.driver {
@@ -790,9 +825,9 @@ pub fn render(gpus: &[Gpu], names: &BTreeMap<Vec<u8>, Vec<u8>>, boot: &[u8]) -> 
             "i915" | "xe" => b"intel",
             _ => b"nvidia",
         };
-        let name = match names.get(&gpu.id) {
-            Some(name) if name != b"-" => [&b"\""[..], name, b"\""].concat(),
-            _ => b"null".to_vec(),
+        let (quote, name) = match names.get(&gpu.id) {
+            Some(name) if name != b"-" => (&b"\""[..], name.as_slice()),
+            _ => (&b""[..], &b"null"[..]),
         };
         let kind = if gpu.kind == b"null" {
             b"null".to_vec()
@@ -800,7 +835,7 @@ pub fn render(gpus: &[Gpu], names: &BTreeMap<Vec<u8>, Vec<u8>>, boot: &[u8]) -> 
             [&b"\""[..], &gpu.kind, b"\""].concat()
         };
         if index > 0 {
-            json.push(b',');
+            budget.append(json, b",")?;
         }
         for part in [
             &b"{\"id\":\""[..],
@@ -810,7 +845,9 @@ pub fn render(gpus: &[Gpu], names: &BTreeMap<Vec<u8>, Vec<u8>>, boot: &[u8]) -> 
             b"\",\"driver\":\"",
             gpu.driver.as_bytes(),
             b"\",\"name\":",
-            &name,
+            quote,
+            name,
+            quote,
             b",\"type\":",
             &kind,
             b",\"asleep\":",
@@ -819,7 +856,7 @@ pub fn render(gpus: &[Gpu], names: &BTreeMap<Vec<u8>, Vec<u8>>, boot: &[u8]) -> 
             &gpu.fragment,
             b"}",
         ] {
-            json.extend_from_slice(part);
+            budget.append(json, part)?;
         }
         for (index, part) in [
             &gpu.id,
@@ -840,5 +877,5 @@ pub fn render(gpus: &[Gpu], names: &BTreeMap<Vec<u8>, Vec<u8>>, boot: &[u8]) -> 
         }
         state.push(b'\n');
     }
-    (json, state)
+    Ok(state)
 }

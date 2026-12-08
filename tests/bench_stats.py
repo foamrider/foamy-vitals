@@ -2,8 +2,8 @@
 
   python3 -I tests/bench_stats.py [--script PATH] [--runs N] [--bar] [--fixture NAME]
 
-Each run is `timeout --kill-after=1s 5s <helper> [--bar]`, as the panel runs
-it, 2.1 s after the previous one so the shared sample cache never answers. The
+Each run uses the panel's timeout and bounded output readers, 2.1 s after
+the previous sample so the shared sample cache never answers. The
 helper is --script PATH, else FOAMY_HELPER (an argv prefix as a JSON list),
 else this checkout's helper as VitalsService.qml launches it (FoamyNative's
 `bash -c 'exec -- "$1/bin/$HOSTTYPE/$2" …'`, so bash's start is counted). CPU is
@@ -137,7 +137,9 @@ def main():
         helper = HELPER
     else:
         helper = NATIVE
-    command = ["timeout", "--kill-after=1s", "5s", *helper] + (["--bar"] if args.bar else [])
+    command = ["timeout", "--kill-after=1s", "5s", "bash", str(ROOT / "stats-output.sh"), *helper] + (
+        ["--bar"] if args.bar else []
+    )
     namespaced = shutil.which("unshare") is not None
     cpu, wall, processes = [], [], []
     try:

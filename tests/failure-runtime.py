@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Offscreen checks of the Panel's failure paths on the selected Omarchy shell.
 
-Fake commands stand in for the boundaries: `timeout` passes through to the
-real one except for the stats helper, whose outcome a mode file picks (a
+Fake commands stand in for the boundaries. A mode file selects the stats
+helper outcome inside the real timeout and output limits (a
 nonzero exit, output that is not a sample, exit 127 as on a CPU without a
 helper, a slow sample, or WARNING_SAMPLE); `df` fails for every mount or for one, or lists no
 local disk; `omarchy-cmd-present` and `omarchy-launch-or-focus-tui`
@@ -15,31 +15,34 @@ them text that /proc never has, or a file that is not there.
 
 import json
 import os
-import shutil
 import sys
 from pathlib import Path
 
 KIT = Path(os.environ.get("FOAMY_KIT", Path.home() / "GitHub/Personal/foamy-kit"))
 sys.path.insert(0, str(KIT / "preview"))
 import harness  # noqa: E402
+from fakesys import Tree  # noqa: E402
 
 PLUGIN = Path(__file__).resolve().parents[1]
-TIMEOUT = shutil.which("timeout") or "/usr/bin/timeout"
+
 
 FAKEBIN = {
-    "timeout": f"""#!/bin/sh
-case " $* " in
-*foamy-vitals-helper*)
+    "bash": """#!/bin/sh
+case "$3" in
+foamy-native)
   echo "$*" >>"$FOAMY_OUT/helper-calls"
   case $(cat "$FOAMY_OUT/helper-mode" 2>/dev/null) in
   slow) sleep 1 ;;
   fail) exit 1 ;;
   garbage) echo 'not a sample'; exit 0 ;;
   missing) exit 127 ;;
+  limit) head -c 4096 /dev/zero | tr '\\0' x >&2; exec cat "$FOAMY_OUT/sample-limit" ;;
+  over|long) exec cat "$FOAMY_OUT/sample-$(cat "$FOAMY_OUT/helper-mode")" ;;
+  noisy) head -c 4097 /dev/zero | tr '\\0' x >&2; exec cat "$FOAMY_OUT/sample-limit" ;;
   warning) sed 's/"@NOW@"/'"$(date +%s%3N)"'/' "$FOAMY_OUT/warning-sample"; exit 0 ;;
   esac ;;
 esac
-exec {TIMEOUT} "$@"
+exec /bin/bash "$@"
 """,
     # df's outcome comes from a mode file too: nothing (every mount failed),
     # "partial" (rows, then exit 1 for one dead mount, as GNU df does), "ok",
@@ -140,6 +143,7 @@ WARNING_SAMPLE = {
     ],
     "processes": [],
     "memoryProcesses": [],
+    "network": None,
 }
 
 SHELL = r"""
@@ -305,8 +309,60 @@ ShellRoot {
     // The reply may be the helper's cached full line, so the mode is not checked.
     check(s.telemetryError === "" && typeof s.stats.sampleTimeMs === "number" && Array.isArray(s.stats.cores),
           "the next good sample clears the error (" + s.telemetryError + ")")
+    verifyTelemetry(s.stats)
+    shell.sampleIn("limit")
+    wait.waitFor(sampled, 15000, function() {
+      check(s.telemetryError === "" && s.stats.cpu === 97 && s.lastDiagnostic.length === 4096,
+            "a complete 1 MiB UTF-8 sample and 4 KiB diagnostic are accepted")
+      checkOverflow("over", function() {
+        checkOverflow("long", function() { checkOverflow("noisy", resumeWarnings) })
+      })
+    }, "the exact-limit sample ends")
+  }
+  function checkOverflow(mode, next) {
+    sampleIn(mode)
+    wait.waitFor(sampled, 15000, function() {
+      check(s.telemetryError === "Telemetry unavailable. Retrying…" && s.stats.mode === undefined,
+            mode + ": overflow rejects even a valid sample prefix")
+      check(s.statsProcess.stdout.text.length <= 1048576 && s.statsProcess.stderr.text.length <= 4096,
+            mode + ": each Qt collector receives bounded output")
+      next()
+    }, mode + ": the oversized producer ends")
+  }
+  function resumeWarnings() {
     shell.sampleIn("warning")
     wait.waitFor(sampled, 15000, warningOpen, "the warning sample ends")
+  }
+  function verifyTelemetry(base) {
+    var good = Object.assign({}, base, {
+      mode: "full", cpu: 0, cores: [0, null], memUsedKb: 0, memTotalKb: 0,
+      processes: [{name: "worker", where: "", pct: 175.5}],
+      memoryProcesses: [{name: "worker", where: "build", rssKb: 1024}]
+    })
+    var malformed = [
+      {cpu: false}, {cpu: ""}, {cores: [null, 101]}, {cpuTempCrit: "95"},
+      {mode: "unknown"}, {memUsedKb: -1}, {sampleTimeMs: -1},
+      {processes: [null]}, {processes: [{name: "worker", where: 3, pct: 1}]},
+      {memoryProcesses: [{name: "worker", where: "", rssKb: "3"}]},
+      {network: {interface: "eth0", rxBytes: false, txBytes: 1}}, {network: undefined},
+      {gpus: [null]}, {gpus: [base.gpus[0], base.gpus[0]]},
+      {gpus: [Object.assign({}, base.gpus[0], {vramUsed: 10, vramTotal: 2})]},
+      {gpus: [Object.assign({}, base.gpus[0], {busy: "99"})]},
+      {gpus: [Object.assign({}, base.gpus[0], {thermals: [{temperature: null, critical: 95, label: "Edge"}]})]}
+    ]
+    malformed.forEach(function(fields) {
+      good.sampleTimeMs = s.sampledAt + 1
+      s.parse(JSON.stringify(good))
+      check(a.barText === "CPU 0%" && s.telemetryError === "" && s.detail.processes[0].pct === 175.5,
+            "a valid zero and multicore process ranking are available after recovery")
+      s.parse(JSON.stringify(Object.assign({}, good, fields)))
+      check(a.barText === "CPU --" && s.telemetryError === "Telemetry unavailable. Retrying…"
+            && !s.detail.processes.length && !s.detail.memoryProcesses.length
+            && s.history.cpu[s.history.cpu.length - 1].value === null,
+            "malformed " + Object.keys(fields)[0] + " clears the reading and rankings and breaks history")
+    })
+    s.parse(JSON.stringify(Object.assign({}, good, {cpu: null, sampleTimeMs: s.sampledAt + 1})))
+    check(s.telemetryError === "" && a.barText === "CPU --", "an unknown CPU reading is available as a gap")
   }
   // Warnings and the GPU row error, in the popup. main() picks a theme
   // whose red reads 2.70:1 on the popup: each text must lighten to read on
@@ -643,7 +699,20 @@ def main():
     run = harness.Run(
         harness.test_host(), SHELL, plugin=PLUGIN, theme=theme, prefix="foamy-vitals-failure-", fakebin=FAKEBIN
     )
+    tree = Tree(run.base / "fixture")
+    tree.process(123, "worker", 0, 256)
+    tree.gpu("0000:03:00.0", "amdgpu", files={})
+    for key in ("FOAMY_VITALS_PROC", "FOAMY_VITALS_SYS", "FOAMY_VITALS_PCI_IDS"):
+        run.env[key] = tree.env()[key]
     (run.out / "warning-sample").write_text(json.dumps(WARNING_SAMPLE) + "\n")
+    # Multibyte content makes the byte boundary differ from QString.length.
+    limit = 1 << 20
+    value = dict(WARNING_SAMPLE, sampleTimeMs=1234)
+    value["gpus"] = [dict(value["gpus"][0], name="ø" * (limit // 4))]
+    sample = json.dumps(value, ensure_ascii=False).encode().ljust(limit - 1) + b"\n"
+    (run.out / "sample-limit").write_bytes(sample)
+    (run.out / "sample-over").write_bytes(sample + b" ")
+    (run.out / "sample-long").write_bytes(sample + b" " * limit)
     # Inspect the two real df PIDs before the harness kills its private session.
     run.start()
     try:

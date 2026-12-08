@@ -627,7 +627,7 @@ impl Device {
     }
 
     /// `{"busy":…,"memoryPrivate":…,"frequencyMHz":…,"thermals":[…],"error":…}`.
-    fn render(&self) -> Vec<u8> {
+    fn render(&self, budget: &mut text::SampleBudget) -> Result<Vec<u8>, text::SampleTooLarge> {
         let float = |value: Option<f64>| value.map_or_else(|| "null".to_string(), py_float);
         let number = |value: Option<String>| value.unwrap_or_else(|| "null".to_string());
         let mut out = format!(
@@ -637,25 +637,27 @@ impl Device {
             number(self.frequency.map(|v| v.to_string())),
         )
         .into_bytes();
+        budget.charge(out.len())?;
         for (index, thermal) in self.thermals.iter().enumerate() {
             if index > 0 {
-                out.push(b',');
+                budget.append(&mut out, b",")?;
             }
-            out.extend_from_slice(
+            budget.append(
+                &mut out,
                 format!(
                     "{{\"temperature\":{},\"critical\":{},\"label\":",
                     py_float(thermal.temperature),
                     float(thermal.critical)
                 )
                 .as_bytes(),
-            );
-            py_json_str(&mut out, &thermal.label);
-            out.push(b'}');
+            )?;
+            text::py_json_string(&thermal.label, |part| budget.append(&mut out, part))?;
+            budget.append(&mut out, b"}")?;
         }
-        out.extend_from_slice(b"],\"error\":");
-        py_json_str(&mut out, self.error);
-        out.push(b'}');
-        out
+        budget.append(&mut out, b"],\"error\":")?;
+        text::py_json_string(self.error, |part| budget.append(&mut out, part))?;
+        budget.append(&mut out, b"}")?;
+        Ok(out)
     }
 }
 
@@ -709,17 +711,80 @@ pub struct Request {
 /// What `intel_stats.py` would have let escape (an exception it does not
 /// catch): the whole run fails, and every requested GPU reads as unavailable.
 #[derive(Debug)]
-pub struct Crash(pub String);
+enum Crash {
+    Sensor(String),
+    TooLarge,
+}
 
-/// One reading per request, in order (`json.dumps` objects), or the crash;
-/// and the diagnostics for stderr.
-pub fn collect(
+impl From<text::SampleTooLarge> for Crash {
+    fn from(_: text::SampleTooLarge) -> Self {
+        Self::TooLarge
+    }
+}
+
+const DIAGNOSTIC_LIMIT: usize = 4 * 1024;
+const OMITTED: &str = "Intel telemetry: further diagnostics omitted (4 KiB limit)\n";
+
+struct Diagnostics {
+    text: String,
+    // Last complete record that leaves room for the notice. None after overflow.
+    notice_at: Option<usize>,
+}
+
+impl Diagnostics {
+    fn push(&mut self, prefix: &str, reason: &str) {
+        let Some(notice_at) = self.notice_at else {
+            return;
+        };
+        if prefix.len() + reason.len() + 1 > DIAGNOSTIC_LIMIT - self.text.len() {
+            self.text.truncate(notice_at);
+            self.text.push_str(OMITTED);
+            self.notice_at = None;
+            return;
+        }
+        self.text.push_str(prefix);
+        self.text.push_str(reason);
+        self.text.push('\n');
+        if self.text.len() <= DIAGNOSTIC_LIMIT - OMITTED.len() {
+            self.notice_at = Some(self.text.len());
+        }
+    }
+}
+
+pub struct Report {
+    pub readings: Result<Option<Vec<Vec<u8>>>, text::SampleTooLarge>,
+    pub diagnostics: String,
+}
+
+/// One reading per request, in order. A sensor crash makes every Intel GPU
+/// unavailable. Both diagnostic prefixes share one stderr budget.
+pub fn collect(paths: &Paths, requests: &[Request], uid: u32, budget: Duration) -> Report {
+    let mut diagnostics = Diagnostics {
+        text: String::with_capacity(DIAGNOSTIC_LIMIT),
+        notice_at: Some(0),
+    };
+    let readings = match readings(paths, requests, uid, budget, &mut diagnostics) {
+        Ok(devices) => Ok(Some(devices)),
+        Err(Crash::Sensor(reason)) => {
+            diagnostics.push("Intel reader failed: ", &reason);
+            Ok(None)
+        }
+        Err(Crash::TooLarge) => Err(text::SampleTooLarge),
+    };
+    Report {
+        readings,
+        diagnostics: diagnostics.text,
+    }
+}
+
+fn readings(
     paths: &Paths,
     requests: &[Request],
     uid: u32,
     budget: Duration,
-) -> (Result<Vec<Vec<u8>>, Crash>, Vec<String>) {
-    let mut diagnostics = Vec::new();
+    diagnostics: &mut Diagnostics,
+) -> Result<Vec<Vec<u8>>, Crash> {
+    let mut sample_budget = text::SampleBudget::default();
     let devices: Vec<String> = requests.iter().map(|r| r.device.clone()).collect();
     let deadline = Instant::now() + budget;
     let mut clients = match read_clients(
@@ -731,9 +796,11 @@ pub fn collect(
     ) {
         Ok(clients) => clients,
         Err(Failure(message)) => {
-            diagnostics.push(format!("Intel telemetry: {message}"));
-            let failed = Device::unavailable().render();
-            return (Ok(vec![failed; requests.len()]), diagnostics);
+            diagnostics.push("Intel telemetry: ", &message);
+            return Ok(requests
+                .iter()
+                .map(|_| Device::unavailable().render(&mut sample_budget))
+                .collect::<Result<_, _>>()?);
         }
     };
     let mut readings = Vec::with_capacity(requests.len());
@@ -755,14 +822,11 @@ pub fn collect(
             },
             device_card(paths.sys, device),
             clients.remove(device).unwrap_or_default(),
-            &mut diagnostics,
-        );
-        match reading {
-            Ok(reading) => readings.push(reading.render()),
-            Err(crash) => return (Err(crash), diagnostics),
-        }
+            diagnostics,
+        )?;
+        readings.push(reading.render(&mut sample_budget)?);
     }
-    (Ok(readings), diagnostics)
+    Ok(readings)
 }
 
 /// The lowest-numbered `card<N>` of a PCI device
@@ -839,10 +903,11 @@ fn baseline(
 /// A sensor file's text: `None` when it can't be read (that value is
 /// skipped), a crash when it is not UTF-8 (Python let that escape).
 fn sensor_text(path: &Path) -> Result<Option<String>, Crash> {
-    match text::read_file(path, SMALL) {
+    match fs::File::open(path).and_then(|file| foamy_helper::io::read_limited(file, SMALL)) {
         Ok(data) => text::py_text(data)
             .map(Some)
-            .map_err(|_| Crash(format!("'utf-8' codec can't decode '{}'", path.display()))),
+            .map_err(|_| Crash::Sensor(format!("'utf-8' codec can't decode '{}'", path.display()))),
+        Err(err) if foamy_helper::io::is_over_limit(&err) => Err(Crash::TooLarge),
         Err(_) => Ok(None),
     }
 }
@@ -854,17 +919,18 @@ fn collect_device(
     base: &Baseline,
     card: Option<PathBuf>,
     clients: Ordered<Client>,
-    diagnostics: &mut Vec<String>,
+    diagnostics: &mut Diagnostics,
 ) -> Result<Device, Crash> {
     let (engines, current) = match baseline(base, clients) {
         Ok(done) => done,
         Err(Failure(message)) => {
-            diagnostics.push(format!("Intel telemetry: {message}"));
+            diagnostics.push("Intel telemetry: ", &message);
             return Ok(Device::unavailable());
         }
     };
     let mut frequencies = Vec::new();
     let mut thermals = Vec::new();
+    let mut sensor_budget = text::SampleBudget::default();
     if let Some(card) = &card {
         let mut files: Vec<PathBuf> = entries(&card.join("gt"), "gt", "")
             .into_iter()
@@ -899,6 +965,8 @@ fn collect_device(
                 .and_then(|text| py_integer(&text, ""));
             let label = sensor_text(&input.with_file_name(format!("{prefix}_label")))?
                 .map_or_else(|| "GPU".to_string(), |text| py_strip(&text).to_string());
+            // The emitted object always contains at least this label and its two quotes.
+            sensor_budget.charge(label.len() + 2)?;
             thermals.push(Thermal {
                 temperature: thousandths(value),
                 critical: critical.filter(|&c| c != 0).map(thousandths),

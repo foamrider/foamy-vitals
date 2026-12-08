@@ -58,7 +58,7 @@ fn truthy(value: &[u8]) -> bool {
     }
 }
 
-pub fn sample(proc: &Path, previous: Option<&[u8]>) -> Sample {
+pub fn sample(proc: &Path, previous: Option<&[u8]>) -> Result<Sample, text::SampleTooLarge> {
     let mut seen: HashMap<&[u8], (f64, f64)> = HashMap::new();
     if let Some(previous) = previous {
         for line in lines(previous) {
@@ -195,18 +195,26 @@ pub fn sample(proc: &Path, previous: Option<&[u8]>) -> Sample {
         reading.mem_total_kb = total;
     }
     if found {
+        if iface.len() > text::SAMPLE_LIMIT {
+            return Err(text::SampleTooLarge);
+        }
         let name = text::clean(&iface);
         let name: Vec<u8> = name.into_iter().filter(|&b| !text::is_c_space(b)).collect();
         let rx = text::awk_f(awk_num(&rx), 0);
         let tx = text::awk_f(awk_num(&tx), 0);
         if !name.is_empty() && text::is_digits(rx.as_bytes()) && text::is_digits(tx.as_bytes()) {
             let mut network = b"{\"interface\":\"".to_vec();
-            network.extend_from_slice(&name);
-            network.extend_from_slice(format!("\",\"rxBytes\":{rx},\"txBytes\":{tx}}}").as_bytes());
+            let mut budget = text::SampleBudget::default();
+            budget.charge(network.len())?;
+            budget.append(&mut network, &name)?;
+            budget.append(
+                &mut network,
+                format!("\",\"rxBytes\":{rx},\"txBytes\":{tx}}}").as_bytes(),
+            )?;
             reading.network = network;
         }
     }
-    Sample { reading, baseline }
+    Ok(Sample { reading, baseline })
 }
 
 #[cfg(test)]
@@ -265,7 +273,8 @@ mod tests {
             )
             .0,
             None,
-        );
+        )
+        .unwrap();
         assert_eq!(first.reading.cpu, b"null");
         assert_eq!(first.reading.cores, b"null,null");
         let baseline = first.baseline.unwrap();
@@ -276,7 +285,8 @@ mod tests {
             )
             .0,
             Some(&baseline),
-        );
+        )
+        .unwrap();
         assert_eq!(
             std::str::from_utf8(&second.reading.cpu),
             Ok("50"),
@@ -299,7 +309,7 @@ mod tests {
     fn a_missing_table_still_answers_and_keeps_the_baseline() {
         let dir = tree("cpu  100 0 0 100\n");
         fs::remove_file(dir.0.join("net/route")).unwrap();
-        let result = sample(&dir.0, None);
+        let result = sample(&dir.0, None).unwrap();
         assert_eq!(result.reading.network, b"null");
         assert_eq!(
             (result.reading.mem_total_kb, result.reading.mem_used_kb),
@@ -308,7 +318,7 @@ mod tests {
         );
         let baseline = result.baseline.expect("the /proc/stat lines were written");
         // The next sample is a delta against that baseline.
-        let next = sample(&tree("cpu  150 0 0 150\n").0, Some(&baseline));
+        let next = sample(&tree("cpu  150 0 0 150\n").0, Some(&baseline)).unwrap();
         assert_eq!(
             std::str::from_utf8(&next.reading.cpu),
             Ok("50"),

@@ -12,9 +12,9 @@ How the lists are made:
 
 ## `foamy-vitals-helper`
 
-- `bin/aarch64/foamy-vitals-helper`: sha256 `d55cc0cc8c53ef83ac5e35a3daa34f1fdde0684ccabd12095c53220ca08b58c2`
-- `bin/x86_64/foamy-vitals-helper`: sha256 `bcb068df3549ba43bf6e16b6f19b47d8d8d3d9f1e0449cdf178d9e7ae887a5e8`
-- `native/native.pin`: source `eee49c3f62903307d54407fe2cb377176da4a021a4a9a8c7908d4684b417024f`, toolchain 1.99.1
+- `bin/aarch64/foamy-vitals-helper`: sha256 `ec167ec002eaa1bbe9af524bc14e4c608d8eed1b69da58a3725a940ef83f9e64`
+- `bin/x86_64/foamy-vitals-helper`: sha256 `254e0d523d06aed21293492be54f5ed945e6a695c787e9e0bad5ae46ac5e3ce4`
+- `native/native.pin`: source `dd5ecfb696cfb8f7cd6046ee78eed2978b368ede3916a72bb44063165244815c`, toolchain 1.99.1
 
 ### Crates linked into `foamy-vitals-helper`
 

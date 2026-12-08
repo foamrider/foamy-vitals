@@ -1,6 +1,7 @@
 pragma Singleton
 import QtQuick
 import Quickshell.Io
+import "Telemetry.js" as Telemetry
 import "History.js" as History
 import "Filesystems.js" as Filesystems
 import "Gpus.js" as Gpus
@@ -63,10 +64,7 @@ QtObject {
 
   function reading(source, key) {
     var v = source ? source[key] : null
-    if (v === null || v === undefined)
-      return NaN
-    var n = Number(v)
-    return isFinite(n) ? n : NaN
+    return Number.isFinite(v) ? v : NaN
   }
 
   // full: popup readings too (a popup is open); otherwise the bar-only sample.
@@ -92,7 +90,7 @@ QtObject {
     pendingFull = false
     fullSample = !!full
     statsPending = true
-    statsProcess.command = ["timeout", "--kill-after=1s", "5s"].concat(FoamyNative.command(pluginDir, "foamy-vitals-helper", full ? ["stats"] : ["stats", "--bar"]))
+    statsProcess.command = ["timeout", "--kill-after=1s", "5s", "bash", pluginDir + "/stats-output.sh"].concat(FoamyNative.command(pluginDir, "foamy-vitals-helper", full ? ["stats"] : ["stats", "--bar"]))
     statsProcess.running = true
     if (full) {
       uptimeFile.reload()
@@ -109,9 +107,9 @@ QtObject {
   }
 
   function recordSample(parsed) {
-    var time = Number(parsed.sampleTimeMs)
+    var time = parsed.sampleTimeMs
     // Cached samples can serve several callers; only append each sample once.
-    if (!isFinite(time) || time <= sampledAt)
+    if (time <= sampledAt)
       return
     var net = History.networkRate(networkSnapshot, parsed.network, time)
     networkSnapshot = net.snapshot
@@ -154,11 +152,13 @@ QtObject {
   function parse(raw) {
     var parsed = null
     try {
-      parsed = JSON.parse(raw)
+      // stats-output.sh bounds the byte streams before the Qt collectors.
+      if (typeof raw === "string" && raw.length <= 1048576)
+        parsed = JSON.parse(raw)
     } catch (error) {
       parsed = null
     }
-    if (!parsed || Array.isArray(parsed) || typeof parsed !== "object" || typeof parsed.sampleTimeMs !== "number" || !isFinite(parsed.sampleTimeMs) || !Array.isArray(parsed.cores) || !Array.isArray(parsed.processes) || !Array.isArray(parsed.memoryProcesses)) {
+    if (!Telemetry.valid(parsed)) {
       fail("Telemetry unavailable. Retrying…")
       return
     }
