@@ -376,6 +376,61 @@ class IntelTest(unittest.TestCase):
         self.assertEqual(gpu["error"], UNAVAILABLE)
         self.assertIn("Intel telemetry:", stderr)
 
+    def test_diagnostics_fit_in_four_kib_and_devices_recover(self):
+        tree = Tree(self.base / ("ø" * 100) / ("ø" * 100))
+        for number in range(10):
+            tree.intel(device=f"0000:{number:02x}:02.0", card=f"card{number}")
+        boot = tree.proc / "sys/kernel/random/boot_id"
+        boot.unlink()
+        reply = tree.run_raw("--bar")
+        self.assertEqual(reply.returncode, 0)
+        self.assertEqual([gpu["error"] for gpu in json.loads(reply.stdout)["gpus"]], [UNAVAILABLE] * 10)
+        self.assertLessEqual(len(reply.stderr), 4096)
+        lines = reply.stderr.decode().splitlines(keepends=True)
+        self.assertGreater(len(lines), 1)
+        self.assertIn(str(boot), lines[0])
+        self.assertTrue(lines[0].endswith("\n"))
+        self.assertEqual(lines[:-1], [lines[0]] * (len(lines) - 1))
+        self.assertEqual(lines[-1], "Intel telemetry: further diagnostics omitted (4 KiB limit)\n")
+
+        boot.write_text("boot-1\n")
+        tree.advance(1, 3)
+        sample, stderr = tree.run("--bar")
+        self.assertEqual(stderr, "")
+        self.assertEqual([gpu["error"] for gpu in sample["gpus"]], [""] * 10)
+
+    def test_sensor_failure_shares_the_last_diagnostic_byte(self):
+        card, _ = self.tree.intel(device=OTHER, card="card2")
+        freq = card / "gt/gt0/rps_act_freq_mhz"
+        freq.parent.mkdir(parents=True)
+        freq.write_bytes(b"\xff")
+        self.tree.state.mkdir(mode=0o700)
+        (self.tree.state / f"intel-{INTEL_DEVICE}.json").write_bytes(b"\xff")
+        reply = self.tree.run_raw("--bar")
+        original = reply.stderr.splitlines(keepends=True)
+        self.assertEqual(len(original), 2)
+        self.assertTrue(original[0].startswith(b"Intel telemetry: "))
+        self.assertTrue(original[1].startswith(b"Intel reader failed: "))
+
+        # An equivalent sysfs path lengthens only the sensor diagnostic.
+        for size in (4096, 4097):
+            with self.subTest(size=size):
+                self.later()
+                env = self.tree.env()
+                env["FOAMY_VITALS_SYS"] = "/" * (size - len(reply.stderr)) + str(self.tree.sys)
+                sample = self.tree.run_raw("--bar", env=env)
+                self.assertEqual(sample.returncode, 0)
+                self.assertEqual([gpu["error"] for gpu in json.loads(sample.stdout)["gpus"]], [UNAVAILABLE] * 2)
+                first, last = sample.stderr.splitlines(keepends=True)
+                self.assertEqual(first, original[0])
+                if size == 4096:
+                    self.assertEqual(len(sample.stderr), size)
+                    self.assertTrue(last.startswith(b"Intel reader failed: "))
+                    self.assertTrue(last.endswith(b"rps_act_freq_mhz'\n"))
+                else:
+                    self.assertLessEqual(len(sample.stderr), 4096)
+                    self.assertEqual(last, b"Intel telemetry: further diagnostics omitted (4 KiB limit)\n")
+
     def test_baseline_preserves_existing_temporary_files(self):
         self.tree.descriptor(41, 3, fdinfo())
         self.tree.state.mkdir(mode=0o700)

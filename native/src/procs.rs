@@ -233,7 +233,11 @@ fn is_tab(b: u8) -> bool {
 
 /// The JSON lists from the ranking lines, as the shell assembled them:
 /// `[{"name":…,"where":…,"pct":…},…]` and `[{…,"rssKb":…},…]`.
-pub fn lists(proc: &Path, ranking: &[u8], home: Option<&[u8]>) -> (Vec<u8>, Vec<u8>) {
+pub fn lists(
+    proc: &Path,
+    ranking: &[u8],
+    home: Option<&[u8]>,
+) -> Result<(Vec<u8>, Vec<u8>), text::SampleTooLarge> {
     let ranking = ranking.strip_suffix(b"\n").unwrap_or(ranking);
     let rows: Vec<Vec<&[u8]>> = ranking
         .split(|&b| b == b'\n')
@@ -271,39 +275,37 @@ pub fn lists(proc: &Path, ranking: &[u8], home: Option<&[u8]>) -> (Vec<u8>, Vec<
 
     let mut procs = b"[".to_vec();
     let mut memory = b"[".to_vec();
+    let mut budget = text::SampleBudget::default();
+    budget.charge(4)?; // Both pairs of array brackets.
     for row in &rows {
         let (kind, pid, name, value) = (row[0], row[1], row[2], row[3]);
         if !text::is_digits(pid) || value.is_empty() {
             continue;
         }
-        let mut entry = b"{\"name\":\"".to_vec();
-        entry.extend_from_slice(&text::clean(name));
-        entry.extend_from_slice(b"\",\"where\":\"");
-        if let Some(base) = place.get(pid) {
-            entry.extend_from_slice(base);
+        let (list, field) = match kind {
+            b"P" if is_decimal_number(value) => (&mut procs, &b",\"pct\":"[..]),
+            b"M" if text::is_digits(value) => (&mut memory, &b",\"rssKb\":"[..]),
+            _ => continue,
+        };
+        if list.len() > 1 {
+            budget.append(list, b",")?;
         }
-        entry.push(b'"');
-        if kind == b"P" && is_decimal_number(value) {
-            if procs.len() > 1 {
-                procs.push(b',');
-            }
-            procs.extend_from_slice(&entry);
-            procs.extend_from_slice(b",\"pct\":");
-            procs.extend_from_slice(value);
-            procs.push(b'}');
-        } else if kind == b"M" && text::is_digits(value) {
-            if memory.len() > 1 {
-                memory.push(b',');
-            }
-            memory.extend_from_slice(&entry);
-            memory.extend_from_slice(b",\"rssKb\":");
-            memory.extend_from_slice(value);
-            memory.push(b'}');
+        for part in [
+            &b"{\"name\":\""[..],
+            &text::clean(name),
+            b"\",\"where\":\"",
+            place.get(pid).map_or(&b""[..], Vec::as_slice),
+            b"\"",
+            field,
+            value,
+            b"}",
+        ] {
+            budget.append(list, part)?;
         }
     }
     procs.push(b']');
     memory.push(b']');
-    (procs, memory)
+    Ok((procs, memory))
 }
 
 /// `^[0-9]+(\.[0-9]+)?$`.

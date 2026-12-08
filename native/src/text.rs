@@ -20,6 +20,41 @@ pub const SMALL: u64 = 1 << 20;
 /// Whole procfs tables (`/proc/stat` on a many-core machine, `/proc/net/dev`).
 pub const TABLE: u64 = 16 << 20;
 
+/// Aggregate encoded bytes, including separators and the terminating newline.
+/// Separate intermediate collections also charge their rows before retaining them.
+pub const SAMPLE_LIMIT: usize = 1 << 20;
+
+#[derive(Debug, Clone, Copy)]
+pub struct SampleTooLarge;
+
+impl From<SampleTooLarge> for foamy_helper::Failure {
+    fn from(_: SampleTooLarge) -> Self {
+        Self::coded(
+            "SAMPLE_TOO_LARGE",
+            "telemetry exceeds the 1 MiB sample limit",
+        )
+    }
+}
+
+#[derive(Default)]
+pub struct SampleBudget(usize);
+
+impl SampleBudget {
+    pub fn charge(&mut self, bytes: usize) -> Result<(), SampleTooLarge> {
+        if bytes > SAMPLE_LIMIT - self.0 {
+            return Err(SampleTooLarge);
+        }
+        self.0 += bytes;
+        Ok(())
+    }
+
+    pub fn append(&mut self, out: &mut Vec<u8>, part: &[u8]) -> Result<(), SampleTooLarge> {
+        self.charge(part.len())?;
+        out.extend_from_slice(part);
+        Ok(())
+    }
+}
+
 // --- Bash -----------------------------------------------------------------
 
 /// The first line of `data` the way `read` sees it: up to the first newline,
@@ -519,26 +554,34 @@ pub fn py_round1(x: f64) -> f64 {
 
 /// A JSON string as `json.dumps` writes it (`ensure_ascii=True`).
 pub fn py_json_str(out: &mut Vec<u8>, s: &str) {
-    out.push(b'"');
+    let Ok(()) = py_json_string(s, |bytes| {
+        out.extend_from_slice(bytes);
+        Ok::<(), std::convert::Infallible>(())
+    });
+}
+
+pub fn py_json_string<E>(s: &str, mut append: impl FnMut(&[u8]) -> Result<(), E>) -> Result<(), E> {
+    append(b"\"")?;
     for c in s.chars() {
         match c {
-            '"' => out.extend_from_slice(b"\\\""),
-            '\\' => out.extend_from_slice(b"\\\\"),
-            '\n' => out.extend_from_slice(b"\\n"),
-            '\r' => out.extend_from_slice(b"\\r"),
-            '\t' => out.extend_from_slice(b"\\t"),
-            '\u{08}' => out.extend_from_slice(b"\\b"),
-            '\u{0c}' => out.extend_from_slice(b"\\f"),
-            ' '..='~' => out.push(c as u8),
+            '"' => append(b"\\\"")?,
+            '\\' => append(b"\\\\")?,
+            '\n' => append(b"\\n")?,
+            '\r' => append(b"\\r")?,
+            '\t' => append(b"\\t")?,
+            '\u{08}' => append(b"\\b")?,
+            '\u{0c}' => append(b"\\f")?,
+            ' '..='~' => append(&[c as u8])?,
             _ => {
                 let mut units = [0u16; 2];
                 for unit in c.encode_utf16(&mut units) {
-                    out.extend_from_slice(format!("\\u{unit:04x}").as_bytes());
+                    append(format!("\\u{unit:04x}").as_bytes())?;
                 }
             }
         }
     }
-    out.push(b'"');
+    append(b"\"")?;
+    Ok(())
 }
 
 #[cfg(test)]

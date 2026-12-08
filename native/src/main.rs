@@ -14,8 +14,9 @@
 //! and exits 2 (`stats.sh` ignored unknown arguments). A helper bug (a
 //! panic) prints `{"ok":false,"code":"INTERNAL",…}` in place of the sample
 //! and exits 101; one in the Intel scan thread while or after the sample is
-//! written waits for the whole line and adds no second reply. Otherwise the
-//! exit is 0 and stdout is exactly one line, the sample:
+//! written waits for the whole line and adds no second reply. Lock failures
+//! and oversized samples (`SAMPLE_TOO_LARGE`) exit 1. On success stdout is
+//! exactly one line, at most 1 MiB including its newline:
 //!
 //! ```text
 //! {"mode":"full"|"bar","sampleTimeMs":N,"cpu":N|null,"cores":[N|null,…],
@@ -66,8 +67,10 @@
 //! `/tmp/foamy-vitals-$EUID`: the first that is (or is created as, mode 700) a
 //! real directory owned by this user, and outside a private runtime directory
 //! also mode 700. With neither, the sample works from memory and every delta
-//! starts over. In it, under an exclusive `flock` on `lock` (waited for; a
-//! lock that can't be opened is skipped):
+//! starts over. Directory-backed samples require an exclusive `flock` on `lock`.
+//! If opening it fails (STATE_LOCK) or contention exhausts the run budget
+//! (STATE_LOCK_TIMEOUT), the helper returns a JSON error and exits 1.
+//! While locked, it uses:
 //!
 //! - `current`: `cpu_gen proc_gen proc_at cache_gen cache_at cache_mode
 //!   gpu_gen`; each `*.0`/`*.1` pair is double-buffered: a sample reads one
@@ -129,7 +132,8 @@
 //! stderr carries `Intel telemetry: <reason>` when an Intel reading fails
 //! (the reason's wording is not Python's exception text), and `Intel reader
 //! failed: <reason>` where `intel_stats.py` let an exception escape (a sensor
-//! file that is not UTF-8). Nothing else.
+//! file that is not UTF-8). When these records exceed 4 KiB, a final notice
+//! reports the omitted diagnostics within the same limit.
 //!
 //! # Deliberate differences from stats.sh and intel_stats.py
 //!
@@ -140,7 +144,7 @@
 //!   a `mktemp -d` directory (and never exits 1 when that fails).
 //! - An unset `HOME` no longer aborts full samples (`set -u` exited 1).
 //! - State files are never written through a symlink, and the lock file is
-//!   created 0600 and skipped when it is a symlink or someone else's.
+//!   created 0600 and refused when it is a symlink or someone else's.
 //! - `nvidia-smi` gets `SIGKILL` (its whole process group) at 1.5 s instead
 //!   of `SIGTERM` and `SIGKILL` 0.2 s later, at most 1 MiB of output, and
 //!   stdin `/dev/null`.
@@ -188,7 +192,7 @@ use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -243,7 +247,7 @@ fn main() -> ExitCode {
                     .with_exit_code(2));
                 }
             };
-            Ok(sample(mode))
+            sample(mode)
         },
         json::error_reply,
     )
@@ -286,19 +290,24 @@ fn page_kb() -> f64 {
 }
 
 /// One sample, as the line to print.
-fn sample(mode: Mode) -> Vec<u8> {
+fn sample(mode: Mode) -> Result<Vec<u8>, Failure> {
     let proc = env_path("FOAMY_VITALS_PROC", "/proc");
     let sys = env_path("FOAMY_VITALS_SYS", "/sys");
     let euid = rustix::process::geteuid().as_raw();
-    let mut store = match state::choose_dir(env::var_os("XDG_RUNTIME_DIR"), euid) {
-        Some(dir) => Store::Dir(dir),
-        None => Store::Memory(Default::default()),
+    let (mut store, lock) = match state::choose_dir(env::var_os("XDG_RUNTIME_DIR"), euid) {
+        Some(dir) => {
+            let wait = foamy_helper::process::run_deadline().map_or(RUN_BUDGET, |end| {
+                end.saturating_duration_since(Instant::now())
+            });
+            let lock = FileLock::exclusive_within(&dir.join("lock"), wait)
+                .map_err(|err| {
+                    Failure::coded("STATE_LOCK", format!("cannot lock sample state: {err}"))
+                })?
+                .ok_or_else(|| Failure::coded("STATE_LOCK_TIMEOUT", "sample state is busy"))?;
+            (Store::Dir(dir), Some(Arc::new(lock)))
+        }
+        None => (Store::Memory(Default::default()), None),
     };
-    // One bar instance exists per monitor; a second shell or a manual
-    // refresh can still overlap. Serialise so nobody reads half-written state.
-    let _lock = store
-        .dir()
-        .and_then(|dir| FileLock::exclusive(&dir.join("lock")).ok());
 
     let now = uptime_ms(&proc);
     let mut pointer = store
@@ -309,15 +318,18 @@ fn sample(mode: Mode) -> Vec<u8> {
     let age = now.wrapping_sub(cache_at);
     let serves =
         pointer.cache_mode == b"full" || (pointer.cache_mode == b"bar" && mode == Mode::Bar);
-    if cache_at >= 0 && (0..CACHE_MS).contains(&age) && serves {
-        let name = format!("cache.{}", pointer.cache_gen);
-        if let Some(data) = store.read(&name) {
-            let (cached, complete) = text::first_line(&data);
-            if complete && cached.first() == Some(&b'{') && cached.last() == Some(&b'}') {
-                let mut line = cached;
-                line.push(b'\n');
-                return line;
-            }
+    if cache_at >= 0
+        && (0..CACHE_MS).contains(&age)
+        && serves
+        && let Some(dir) = store.dir()
+    {
+        let path = dir.join(format!("cache.{}", pointer.cache_gen));
+        if let Ok(line) = foamy_helper::fs::read_file_limited(&path, text::SAMPLE_LIMIT as u64)
+            && line.starts_with(b"{")
+            && line.ends_with(b"}\n")
+            && !line[..line.len() - 1].contains(&b'\n')
+        {
+            return Ok(line);
         }
     }
 
@@ -330,7 +342,7 @@ fn sample(mode: Mode) -> Vec<u8> {
         boot
     };
     let saved = store.read(&format!("gpus.{}", pointer.gpu_gen));
-    let mut gpus = gpus::plan(&sys, mode == Mode::Bar, now, &boot, saved.as_deref());
+    let mut gpus = gpus::plan(&sys, mode == Mode::Bar, now, &boot, saved.as_deref())?;
     let requests = gpus::intel_requests(&gpus);
     let intel_job = (!requests.is_empty()).then(|| {
         let (send, receive) = mpsc::channel();
@@ -340,7 +352,10 @@ fn sample(mode: Mode) -> Vec<u8> {
             store.dir().map(Path::to_path_buf),
         );
         let uid = rustix::process::getuid().as_raw();
+        // A timed-out Intel scan can still be writing its baseline when the caller returns.
+        let scan_lock = lock.clone();
         thread::spawn(move || {
+            let _guard = scan_lock;
             let paths = intel::Paths {
                 proc: &paths.0,
                 sys: &paths.1,
@@ -359,7 +374,7 @@ fn sample(mode: Mode) -> Vec<u8> {
     let cpu_name = format!("cpu.{}", pointer.cpu_gen);
     let next_cpu = 1 - pointer.cpu_gen;
     let previous = store.read(&cpu_name);
-    let counters = cpu::sample(&proc, previous.as_deref());
+    let counters = cpu::sample(&proc, previous.as_deref())?;
     let next_name = format!("cpu.{next_cpu}");
     if let Some(baseline) = &counters.baseline {
         store.write(&next_name, baseline);
@@ -398,42 +413,31 @@ fn sample(mode: Mode) -> Vec<u8> {
         }
         let home = env::var_os("HOME");
         (processes, memory_processes) =
-            procs::lists(&proc, &ranking, home.as_ref().map(|home| home.as_bytes()));
+            procs::lists(&proc, &ranking, home.as_ref().map(|home| home.as_bytes()))?;
     }
 
     let temps = sensors::temperatures(&sys);
-    gpus::read_sysfs(&mut gpus, now);
+    gpus::read_sysfs(&mut gpus, now)?;
     gpus::read_nvidia(&mut gpus, now);
     if let Some((job, deadline)) = intel_job {
         let wait = deadline.saturating_duration_since(Instant::now());
         let readings = match job.recv_timeout(wait) {
-            Ok((outcome, diagnostics)) => {
-                for diagnostic in diagnostics {
-                    let _ = writeln!(io::stderr(), "{diagnostic}");
-                }
-                match outcome {
-                    Ok(readings) => Some(readings),
-                    Err(intel::Crash(reason)) => {
-                        let _ = writeln!(io::stderr(), "Intel reader failed: {reason}");
-                        None
-                    }
-                }
+            Ok(report) => {
+                let _ = io::stderr().lock().write_all(report.diagnostics.as_bytes());
+                report.readings?
             }
             Err(_) => None,
         };
         gpus::apply_intel(&mut gpus, readings, now);
     }
     let pci_ids = env_path("FOAMY_VITALS_PCI_IDS", "/usr/share/hwdata/pci.ids");
-    let names = gpus::names(&gpus, &mut store, &boot, &pci_ids);
-    let (gpu_json, gpu_state) = gpus::render(&gpus, &names, &boot);
-    let next_gpu = 1 - pointer.gpu_gen;
-    if store.write(&format!("gpus.{next_gpu}"), &gpu_state) {
-        pointer.gpu_gen = next_gpu;
-    }
+    let (names, cache_names) = gpus::names(&gpus, &store, &boot, &pci_ids)?;
 
     let mut json = b"{\"mode\":\"".to_vec();
     json.extend_from_slice(mode.name());
     json.extend_from_slice(format!("\",\"sampleTimeMs\":{now},\"cpu\":").as_bytes());
+    let mut budget = text::SampleBudget::default();
+    budget.charge(json.len())?;
     for (value, key) in [
         (&reading.cpu[..], &b",\"cores\":["[..]),
         (&reading.cores, b"],\"memUsedKb\":"),
@@ -444,15 +448,33 @@ fn sample(mode: Mode) -> Vec<u8> {
         (&reading.mem_total_kb, b",\"cpuTemp\":"),
         (&temps.cpu_temp, b",\"cpuTempCrit\":"),
         (&temps.cpu_temp_crit, b",\"gpus\":["),
-        (&gpu_json, b"],\"processes\":"),
-        (&processes, b",\"memoryProcesses\":"),
-        (&memory_processes, b",\"network\":"),
-        (&reading.network, b"}\n"),
     ] {
-        json.extend_from_slice(value);
-        json.extend_from_slice(key);
+        budget.append(&mut json, value)?;
+        budget.append(&mut json, key)?;
     }
 
+    let gpu_state = gpus::render(&gpus, &names, &boot, &mut budget, &mut json)?;
+    for part in [
+        &b"],\"processes\":"[..],
+        &processes,
+        b",\"memoryProcesses\":",
+        &memory_processes,
+        b",\"network\":",
+        &reading.network,
+        b"}\n",
+    ] {
+        budget.append(&mut json, part)?;
+    }
+
+    // Publish caches only after the entire sample fits. A failed name lookup or
+    // oversized sample must leave the next refresh free to read corrected inputs.
+    if cache_names {
+        gpus::save_names(&names, &boot, &mut store);
+    }
+    let next_gpu = 1 - pointer.gpu_gen;
+    if store.write(&format!("gpus.{next_gpu}"), &gpu_state) {
+        pointer.gpu_gen = next_gpu;
+    }
     let next_cache = 1 - pointer.cache_gen;
     if store.write(&format!("cache.{next_cache}"), &json) {
         pointer.cache_gen = next_cache;
@@ -460,5 +482,5 @@ fn sample(mode: Mode) -> Vec<u8> {
         pointer.cache_mode = mode.name().to_vec();
     }
     store.write("current", &pointer.render());
-    json
+    Ok(json)
 }
