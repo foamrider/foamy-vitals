@@ -5,10 +5,14 @@ function rank(gpu) {
   return gpu.type === "integrated" ? 0 : gpu.type === "discrete" ? 1 : 2
 }
 
+function validId(id) {
+  return typeof id === "string" && /^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$/.test(id)
+}
+
 function order(gpus) {
   var list = Array.isArray(gpus) ? gpus : []
   return list.filter(function(gpu) {
-    return gpu && typeof gpu.id === "string" && gpu.id !== ""
+    return gpu && validId(gpu.id)
   }).sort(function(a, b) {
     var delta = rank(a) - rank(b)
     if (delta !== 0) return delta

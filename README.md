@@ -50,8 +50,13 @@ One shell runs one sampler, however many monitors show the bar. While every
 popup is closed it takes a bar-only sample every 5 seconds (usage, memory, GPU
 and temperatures). While a popup is open it takes a full sample every 2 seconds
 (adds process rankings and their working directories). Each sample is one run
-of the bundled helper inside `timeout`, two short-lived processes (plus
-`nvidia-smi` for an awake NVIDIA GPU). On the reference laptop (Intel Core
+of the bundled helper inside `timeout`. Before the shell receives output, two
+readers cap the sample at 1 MiB including its newline and diagnostics at 4 KiB.
+Exceeding either limit marks telemetry unavailable until the next good sample.
+The native sampler keeps complete Intel diagnostics within 4 KiB, including a
+notice when it omits further diagnostics. Affected GPUs report unavailable.
+An awake NVIDIA GPU also uses `nvidia-smi`. Measured before the output readers
+were added, on the reference laptop (Intel Core
 Ultra 7, about 460 processes) a bar sample costs about 45 ms of CPU and a full
 one about 58 ms, most of it reading the DRM clients of the user's processes for
 the Intel GPU; without an Intel GPU it is about 8 and 11 ms. Popup content is built on first open and does not update while
@@ -169,8 +174,6 @@ catalogs; right-to-left languages mirror the popup). Missing translations fall
 back to English.
 
 ## Development
-
-`kit/` holds shared components copied from [foamy-kit](https://github.com/foamrider/foamy-kit); edit them there, not here.
 
 Shared controls come from [foamy-kit](https://github.com/foamrider/foamy-kit),
 copied into `kit/` (do not edit; run its `sync.sh`).
